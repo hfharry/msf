@@ -711,7 +711,7 @@ func (a *App) validateMihomoCandidateInDir(ctx context.Context, content, configD
 	if err := validateMihomoSmartConfigSemantics(a.selectedMihomoCoreType(), cfg); err != nil {
 		return mihomoConfigValidation{Valid: false, Error: err.Error(), Warnings: validation.Warnings}
 	}
-	if missing := a.missingMihomoSmartResources(cfg); len(missing) > 0 {
+	if missing := a.missingMihomoSmartResources(cfg, configDir); len(missing) > 0 {
 		labels := make([]string, 0, len(missing))
 		for _, resource := range missing {
 			labels = append(labels, resource.Label)

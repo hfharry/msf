@@ -88,11 +88,14 @@ func smartResourceReceiptPath(target string) string {
 }
 
 func (a *App) installedSmartResourceState(spec smartResourceSpec) smartResourceState {
+	return smartResourceStateAt(spec, a.smartResourceTarget(spec), true)
+}
+
+func smartResourceStateAt(spec smartResourceSpec, target string, useCachedDigest bool) smartResourceState {
 	state := smartResourceState{
 		Key: spec.Key, Label: spec.Label, FileName: spec.FileName, SourceURL: spec.Source,
 		Status: "idle", Message: "尚未下载或完整性未经 MSF 验证",
 	}
-	target := a.smartResourceTarget(spec)
 	receiptRaw, err := os.ReadFile(smartResourceReceiptPath(target))
 	if err != nil {
 		return state
@@ -109,7 +112,7 @@ func (a *App) installedSmartResourceState(spec smartResourceSpec) smartResourceS
 		return state
 	}
 	actual := receipt.Digest
-	if receipt.FileModTimeUnixNS == 0 || receipt.FileModTimeUnixNS != info.ModTime().UnixNano() {
+	if !useCachedDigest || receipt.FileModTimeUnixNS == 0 || receipt.FileModTimeUnixNS != info.ModTime().UnixNano() {
 		actual, err = verifySHA256File(target, receipt.Digest)
 		if err != nil {
 			state.Message = "资源文件完整性校验失败，需要重新下载"
@@ -620,10 +623,26 @@ func validateSmartPolicyPriority(value string) error {
 	return nil
 }
 
-func (a *App) missingMihomoSmartResources(cfg map[string]any) []smartResourceState {
-	states := a.smartResourceStates()
+func (a *App) missingMihomoSmartResources(cfg map[string]any, configDir string) []smartResourceState {
+	keys := requiredMihomoSmartResources(cfg)
+	if len(keys) == 0 {
+		return nil
+	}
+	var states map[string]smartResourceState
+	if configDir == "" {
+		states = a.smartResourceStates()
+	} else {
+		// A restore must validate the actual staged bytes, independent of live
+		// download jobs and any file timestamp cached in an archived receipt.
+		states = make(map[string]smartResourceState, len(keys))
+		specs := mihomoSmartResourceSpecs()
+		for _, key := range keys {
+			spec := specs[key]
+			states[key] = smartResourceStateAt(spec, filepath.Join(configDir, spec.FileName), false)
+		}
+	}
 	missing := make([]smartResourceState, 0, 2)
-	for _, key := range requiredMihomoSmartResources(cfg) {
+	for _, key := range keys {
 		state := states[key]
 		if state.Status != "ready" || !state.Verified {
 			missing = append(missing, state)
