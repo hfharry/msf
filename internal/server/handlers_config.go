@@ -553,6 +553,8 @@ func (a *App) handleHistoryGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleHistoryRollback(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	id := r.PathValue("id")
 	var path, content string
 	err := a.DB.QueryRow(`select file_path,content from config_histories where id=?`, id).Scan(&path, &content)
@@ -682,11 +684,7 @@ func (a *App) handleConfigRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "path_error", err.Error())
 		return
 	}
-	if err := restoreZipToDir(src, filepath.Join(a.DataDir, "configs")); err != nil {
-		writeError(w, http.StatusBadRequest, "restore_failed", err.Error())
-		return
-	}
-	if err := a.reconcileAppliedMihomoUserConfig(); err != nil {
+	if err := a.restoreConfigArchive(r.Context(), src, "configs"); err != nil {
 		writeError(w, http.StatusBadRequest, "restore_failed", err.Error())
 		return
 	}
@@ -736,54 +734,6 @@ func zipDir(root string) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
-}
-
-func restoreZipToDir(src, dest string) error {
-	zr, err := zip.OpenReader(src)
-	if err != nil {
-		return err
-	}
-	defer zr.Close()
-	cleanDest, err := filepath.Abs(dest)
-	if err != nil {
-		return err
-	}
-	for _, file := range zr.File {
-		name := filepath.Clean(filepath.ToSlash(file.Name))
-		if name == "." || strings.HasPrefix(name, "../") || filepath.IsAbs(name) {
-			continue
-		}
-		target := filepath.Join(cleanDest, filepath.FromSlash(name))
-		absTarget, err := filepath.Abs(target)
-		if err != nil || (!strings.HasPrefix(absTarget, cleanDest+string(os.PathSeparator)) && absTarget != cleanDest) {
-			continue
-		}
-		if file.FileInfo().IsDir() {
-			if err := os.MkdirAll(absTarget, file.FileInfo().Mode()); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(absTarget), 0755); err != nil {
-			return err
-		}
-		rc, err := file.Open()
-		if err != nil {
-			return err
-		}
-		out, err := os.OpenFile(absTarget, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, file.FileInfo().Mode())
-		if err != nil {
-			rc.Close()
-			return err
-		}
-		_, copyErr := io.Copy(out, rc)
-		rc.Close()
-		out.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-	}
-	return nil
 }
 
 func (a *App) historyContentForCompare(id, path string) (string, string) {

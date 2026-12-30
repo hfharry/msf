@@ -61,3 +61,25 @@ func TestConfigDeleteAndCopyRequireHistory(t *testing.T) {
 		t.Fatalf("history: %q, %v", saved, err)
 	}
 }
+
+func TestMihomoUserConfigDeleteRequiresHistory(t *testing.T) {
+	app := newTestApp(t)
+	name := "user.yaml"
+	rel := mihomoUserConfigsRelDir + "/" + name
+	writeRestoreFixture(t, filepath.Join(app.DataDir, rel), "mode: rule\n")
+	app.setSetting(mihomoAppliedUserConfigKey, rel)
+	if _, err := app.DB.Exec(`CREATE TRIGGER fail_history BEFORE INSERT ON config_histories
+		BEGIN SELECT RAISE(ABORT,'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodDelete, "/", nil)
+	req.SetPathValue("name", name)
+	w := httptest.NewRecorder()
+	app.handleMihomoUserConfigDelete(w, req)
+	if w.Code < 400 || app.setting(mihomoAppliedUserConfigKey, "") != rel {
+		t.Fatalf("delete status %d, expected preserved selection", w.Code)
+	}
+	if content, err := app.readTextFile(rel); err != nil || content != "mode: rule\n" {
+		t.Fatalf("user file = %q, %v", content, err)
+	}
+}

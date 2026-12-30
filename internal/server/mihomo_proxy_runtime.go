@@ -690,6 +690,10 @@ func (a *App) handleMihomoProxyConfigValidate(w http.ResponseWriter, r *http.Req
 }
 
 func (a *App) validateMihomoCandidateContent(ctx context.Context, content string) mihomoConfigValidation {
+	return a.validateMihomoCandidateInDir(ctx, content, "")
+}
+
+func (a *App) validateMihomoCandidateInDir(ctx context.Context, content, configDir string) mihomoConfigValidation {
 	validation := a.validateMihomoConfigContent(content)
 	if !validation.Valid {
 		return validation
@@ -718,13 +722,13 @@ func (a *App) validateMihomoCandidateContent(ctx context.Context, content string
 			Warnings: validation.Warnings,
 		}
 	}
-	if err := a.testMihomoCandidateWithCore(ctx, content); err != nil {
+	if err := a.testMihomoCandidateWithCore(ctx, content, configDir); err != nil {
 		return mihomoConfigValidation{Valid: false, Error: err.Error(), Warnings: validation.Warnings}
 	}
 	return validation
 }
 
-func (a *App) testMihomoCandidateWithCore(ctx context.Context, content string) error {
+func (a *App) testMihomoCandidateWithCore(ctx context.Context, content, configDir string) error {
 	spec, err := a.Services.spec("mihomo")
 	if err != nil {
 		return err
@@ -758,8 +762,11 @@ func (a *App) testMihomoCandidateWithCore(ctx context.Context, content string) e
 
 	testCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(testCtx, spec.Binary, "-t", "-d", spec.Dir, "-f", tmpPath)
-	cmd.Dir = spec.Dir
+	if configDir == "" {
+		configDir = spec.Dir
+	}
+	cmd := exec.CommandContext(testCtx, spec.Binary, "-t", "-d", configDir, "-f", tmpPath)
+	cmd.Dir = configDir
 	output, runErr := cmd.CombinedOutput()
 	text := strings.TrimSpace(string(output))
 	failedOutput := strings.Contains(strings.ToLower(text), "level=fatal") || strings.Contains(text, "Parse config error")
