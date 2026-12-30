@@ -110,3 +110,63 @@ func TestConfigArchiveAppliedSelection(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigArchiveValidatesStagedSmartModel(t *testing.T) {
+	for _, valid := range []bool{true, false} {
+		name := "archive_has_valid_model"
+		if !valid {
+			name = "archive_breaks_live_model"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := newTestApp(t)
+			if _, err := a.insertSetupSnapshot(SetupConfig{MihomoCoreType: "smart"}, true); err != nil {
+				t.Fatal(err)
+			}
+			if a.selectedMihomoCoreType() != "smart" {
+				t.Fatal("fixture needs smart")
+			}
+			selected := mihomoUserConfigsRelDir + "/sample.yaml"
+			a.setMihomoConfigMode("custom")
+			a.setSetting(mihomoAppliedUserConfigKey, selected)
+			old := testMihomoConfigYAML("Old")
+			writeRestoreFixture(t, filepath.Join(a.DataDir, selected), old)
+			writeRestoreFixture(t, filepath.Join(a.DataDir, mihomoActiveConfigRelPath), old)
+			src := t.TempDir()
+			config := strings.Replace(testMihomoConfigYAML("Smart"), "type: select", "type: smart\n    uselightgbm: true", 1)
+			writeRestoreFixture(t, filepath.Join(src, "user_configs/sample.yaml"), config)
+			spec := mihomoSmartResourceSpecs()["lightgbm"]
+			body := []byte("verified model payload")
+			target := filepath.Join(src, spec.FileName)
+			if !valid {
+				writeRestoreFixture(t, target, strings.Repeat("x", len(body)))
+				target = a.smartResourceTarget(spec)
+			}
+			writeRestoreFixture(t, target, string(body))
+			receipt := smartResourceReceipt{Digest: testDigest(body), Size: int64(len(body)), SourceURL: spec.Source, VerificationSource: smartResourceVerificationSource}
+			if err := writeSmartResourceReceipt(smartResourceReceiptPath(target), receipt); err != nil {
+				t.Fatal(err)
+			}
+			if a.installedSmartResourceState(spec).Verified == valid {
+				t.Fatal("unexpected initial state")
+			}
+			data, err := zipDir(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			archive := filepath.Join(t.TempDir(), "archive.zip")
+			writeRestoreFixture(t, archive, string(data))
+			err = a.restoreConfigArchive(t.Context(), archive, "configs/mihomo")
+			if !valid {
+				for _, path := range []string{selected, mihomoActiveConfigRelPath} {
+					if got, readErr := a.readTextFile(path); readErr != nil || got != old {
+						t.Errorf("changed %s after rejected archive: %v", path, readErr)
+					}
+				}
+			}
+			verified := a.installedSmartResourceState(spec).Verified
+			if (err == nil) != valid || !verified {
+				t.Errorf("archive valid=%v, restore error=%v, live verified after restore=%v", valid, err, verified)
+			}
+		})
+	}
+}
