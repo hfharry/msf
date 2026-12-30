@@ -250,7 +250,17 @@ func (sm *ServiceManager) Stop(ctx context.Context, name string) (ServiceStatus,
 func (sm *ServiceManager) stop(ctx context.Context, name string, persistDesired bool) (ServiceStatus, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	return sm.stopLocked(ctx, normalizeServiceName(name), persistDesired)
+	name = normalizeServiceName(name)
+	sm.cancelRestartLocked(name)
+	delete(sm.lastBackoff, name)
+	return sm.stopLocked(ctx, name, persistDesired)
+}
+
+func (sm *ServiceManager) cancelRestartLocked(name string) {
+	if timer := sm.restartTimers[name]; timer != nil {
+		timer.Stop()
+		delete(sm.restartTimers, name)
+	}
 }
 
 func (sm *ServiceManager) stopLocked(ctx context.Context, name string, persistDesired bool) (ServiceStatus, error) {
@@ -261,11 +271,6 @@ func (sm *ServiceManager) stopLocked(ctx context.Context, name string, persistDe
 	// Mark the intent before signaling so the exit waiter treats the death
 	// as deliberate and never queues an auto-restart — even when the desired
 	// state intentionally stays "true" (StopAll / restart flows).
-	if timer := sm.restartTimers[name]; timer != nil {
-		timer.Stop()
-		delete(sm.restartTimers, name)
-	}
-	delete(sm.lastBackoff, name)
 	sm.deliberateStop[name] = true
 	pid := readPID(spec.PIDFile)
 	if pid <= 0 {
@@ -334,7 +339,15 @@ func (sm *ServiceManager) Restart(ctx context.Context, name string) (ServiceStat
 		delete(sm.deliberateStop, name)
 		return st, err
 	}
-	return sm.startLocked(ctx, name)
+	// Keep a pending retry until the replacement is running. A launch
+	// failure before cmd.Start has no exit waiter to schedule recovery.
+	st, err = sm.startLocked(ctx, name)
+	if err == nil {
+		sm.cancelRestartLocked(name)
+	} else if sm.app.setting(serviceDesiredKey(name), "") == "true" {
+		sm.scheduleRestartLocked(name)
+	}
+	return st, err
 }
 
 func (sm *ServiceManager) StopAll(ctx context.Context) error {
