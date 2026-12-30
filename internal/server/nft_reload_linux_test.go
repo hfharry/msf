@@ -71,15 +71,21 @@ func TestNFTAtomicReload(t *testing.T) {
 	if !strings.Contains(rules, "lookup 100") || !strings.Contains(routes, "dev lo") {
 		t.Fatal("missing initial policy routing")
 	}
-	apply("table inet msf { invalid syntax here }\n", true)
-	if got := run("ip", "rule", "list"); got != rules {
-		t.Errorf("policy rules changed after rejection: %s", got)
+	for _, rejected := range []string{
+		"table inet msf { invalid syntax here }\n",
+		second + "add rule inet msf replacement jump missing_chain\n",
+		"#!/usr/sbin/nft -f\nflush ruleset\n# no replacement\n",
+	} {
+		apply(rejected, true)
+		if got := run("ip", "rule", "list"); got != rules {
+			t.Errorf("policy rules changed after rejection: %s", got)
+		}
+		if got := run("ip", "route", "list", "table", "100"); got != routes {
+			t.Errorf("policy routes changed after rejection: %s", got)
+		}
+		run("nft", "list", "chain", "inet", "msf", "previous")
 	}
-	if got := run("ip", "route", "list", "table", "100"); got != routes {
-		t.Errorf("policy routes changed after rejection: %s", got)
-	}
-	run("nft", "list", "chain", "inet", "msf", "previous")
-	apply(second, false)
+	apply("flush ruleset\n"+second, false)
 	apply(second, false)
 	table := run("nft", "list", "table", "inet", "msf")
 	if strings.Contains(table, "previous") || strings.Count(table, "chain replacement") != 1 {

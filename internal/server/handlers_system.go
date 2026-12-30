@@ -458,23 +458,27 @@ func (a *App) applyNFT(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("root permission is required to apply nftables and policy routing")
 	}
 	nftPath := filepath.Join(a.DataDir, "configs/network/network.nft")
-	if _, err := os.Stat(nftPath); err != nil {
-		return "", fmt.Errorf("nftables config is missing: %s", nftPath)
-	}
-	if err := sanitizeNFTConfigFile(nftPath); err != nil {
+	config, err := sanitizedNFTConfig(nftPath)
+	if err != nil {
 		return "", err
 	}
+	// nft commits a file as one batch. The idempotent add also makes the
+	// delete valid on first install, without requiring the newer destroy verb.
+	// Keep the existing routes in place until the kernel accepts the batch.
+	batch := strings.NewReader("add table inet msf\ndelete table inet msf\n" + config)
 	var output bytes.Buffer
-	ignoreNetworkCommandError(ctx, &output, 8*time.Second, "nft", "delete", "table", "inet", "msf")
-	cmds := [][]string{{"nft", "-f", nftPath}}
+	out, err := combinedOutputWithInput(ctx, 8*time.Second, batch, "nft", "-f", "-")
+	appendCommandOutput(&output, out)
+	if err != nil {
+		return output.String(), fmt.Errorf("apply nftables %s: %w", nftPath, err)
+	}
 	runNetworkCommandsIgnoringErrors(ctx, &output, 8*time.Second, policyRouteReconcileDeleteCommands())
 	enableIPv6 := false
 	if cfg, ok := a.latestSetupConfig(); ok {
 		cfg.defaults()
 		enableIPv6 = cfg.EnableIPv6
 	}
-	cmds = append(cmds, policyRouteInstallCommands(enableIPv6)...)
-	for _, args := range cmds {
+	for _, args := range policyRouteInstallCommands(enableIPv6) {
 		if err := runNetworkCommand(ctx, &output, 8*time.Second, args...); err != nil {
 			return output.String(), err
 		}
@@ -560,20 +564,32 @@ func runNetworkCommandsIgnoringErrors(ctx context.Context, output *bytes.Buffer,
 	}
 }
 
-func sanitizeNFTConfigFile(path string) error {
+func sanitizedNFTConfig(path string) (string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return err
+		return "", fmt.Errorf("nftables config is missing: %w", err)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	sanitized := stripGlobalNFTRulesetFlush(string(raw))
-	if sanitized == string(raw) {
-		return nil
+	hasCommands := false
+	for line := range strings.SplitSeq(sanitized, "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			hasCommands = true
+			break
+		}
 	}
-	return os.WriteFile(path, []byte(sanitized), info.Mode())
+	if !hasCommands {
+		return "", fmt.Errorf("empty nftables config: %s", path)
+	}
+	if sanitized != string(raw) {
+		if err := os.WriteFile(path, []byte(sanitized), info.Mode()); err != nil {
+			return "", err
+		}
+	}
+	return sanitized, nil
 }
 
 func stripGlobalNFTRulesetFlush(text string) string {
@@ -699,9 +715,14 @@ func (a *App) nftStatus() map[string]any {
 }
 
 func combinedOutputWithTimeout(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
+	return combinedOutputWithInput(ctx, timeout, nil, name, args...)
+}
+
+func combinedOutputWithInput(ctx context.Context, timeout time.Duration, input io.Reader, name string, args ...string) ([]byte, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, name, args...)
+	cmd.Stdin = input
 	out, err := cmd.CombinedOutput()
 	if cmdCtx.Err() == context.DeadlineExceeded {
 		return out, fmt.Errorf("%s %s timed out after %s", name, strings.Join(args, " "), timeout)
