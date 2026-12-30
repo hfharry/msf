@@ -1201,13 +1201,23 @@ func (a *App) storeJSONSetting(key string, value any) {
 	a.setSetting(key, string(b))
 }
 
-func (a *App) createConfigHistory(service, path, content, comment, username string) {
+func (a *App) createConfigHistory(service, path, content, comment, username string) (int64, error) {
+	return insertConfigHistory(a.DB, service, path, content, comment, username)
+}
+
+func insertConfigHistory(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, service, path, content, comment, username string) (int64, error) {
 	if username == "" {
 		username = "system"
 	}
 	now := nowString()
-	_, _ = a.DB.Exec(`insert into config_histories(service,file_path,content,comment,is_stable,created_by,created_at,updated_at) values(?,?,?,?,?,?,?,?)`,
+	res, err := db.Exec(`insert into config_histories(service,file_path,content,comment,is_stable,created_by,created_at,updated_at) values(?,?,?,?,?,?,?,?)`,
 		service, path, content, comment, false, username, now, now)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
 }
 
 func currentUsername(r *http.Request) string {
