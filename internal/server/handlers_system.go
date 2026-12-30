@@ -451,6 +451,8 @@ func (a *App) handleNFTApply(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) applyNFT(ctx context.Context) (string, error) {
+	a.nftMu.Lock()
+	defer a.nftMu.Unlock()
 	if runtime.GOOS != "linux" {
 		return "", fmt.Errorf("nftables is only supported on Linux")
 	}
@@ -464,26 +466,33 @@ func (a *App) applyNFT(ctx context.Context) (string, error) {
 	}
 	// nft commits a file as one batch. The idempotent add also makes the
 	// delete valid on first install, without requiring the newer destroy verb.
-	// Keep the existing routes in place until the kernel accepts the batch.
-	batch := strings.NewReader("add table inet msf\ndelete table inet msf\n" + config)
+	batch := "add table inet msf\ndelete table inet msf\n" + config
 	var output bytes.Buffer
-	out, err := combinedOutputWithInput(ctx, 8*time.Second, batch, "nft", "-f", "-")
-	appendCommandOutput(&output, out)
+	nft := func(ctx context.Context, args ...string) error {
+		out, err := combinedOutputWithInput(ctx, 8*time.Second, strings.NewReader(batch), "nft", args...)
+		appendCommandOutput(&output, out)
+		if err != nil {
+			return fmt.Errorf("apply nftables %s: %w", nftPath, err)
+		}
+		return nil
+	}
+	cfg, ok := a.latestSetupConfig()
+	plan, err := planPolicyRoutes(ctx, &output, ok && cfg.EnableIPv6)
 	if err != nil {
-		return output.String(), fmt.Errorf("apply nftables %s: %w", nftPath, err)
+		return output.String(), err
 	}
-	runNetworkCommandsIgnoringErrors(ctx, &output, 8*time.Second, policyRouteReconcileDeleteCommands())
-	enableIPv6 := false
-	if cfg, ok := a.latestSetupConfig(); ok {
-		cfg.defaults()
-		enableIPv6 = cfg.EnableIPv6
-	}
-	for _, args := range policyRouteInstallCommands(enableIPv6) {
-		if err := runNetworkCommand(ctx, &output, 8*time.Second, args...); err != nil {
+	if len(plan) > 0 {
+		// Reject invalid batches before changing any policy route.
+		if err := nft(ctx, "-c", "-f", "-"); err != nil {
 			return output.String(), err
 		}
 	}
-	return output.String(), nil
+	err = commitPolicyRoutes(ctx, plan, func(ctx context.Context, args ...string) error {
+		return runNetworkCommand(ctx, &output, 8*time.Second, args...)
+	}, func(ctx context.Context) error {
+		return nft(ctx, "-f", "-")
+	})
+	return output.String(), err
 }
 
 func policyRouteRuleDeleteCommands() [][]string {
@@ -494,20 +503,6 @@ func policyRouteRuleDeleteCommands() [][]string {
 	}
 	for i := 0; i < attemptsPerFamily; i++ {
 		cmds = append(cmds, []string{"ip", "-6", "rule", "del", "fwmark", "1", "table", "100"})
-	}
-	return cmds
-}
-
-func policyRouteInstallCommands(enableIPv6 bool) [][]string {
-	cmds := [][]string{
-		{"ip", "rule", "add", "fwmark", "1", "table", "100"},
-		{"ip", "route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", "100"},
-	}
-	if enableIPv6 {
-		cmds = append(cmds,
-			[]string{"ip", "-6", "rule", "add", "fwmark", "1", "table", "100"},
-			[]string{"ip", "-6", "route", "replace", "local", "::/0", "dev", "lo", "table", "100"},
-		)
 	}
 	return cmds
 }
@@ -614,6 +609,8 @@ func (a *App) handleNFTClear(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) clearNFT(ctx context.Context) (string, error) {
+	a.nftMu.Lock()
+	defer a.nftMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

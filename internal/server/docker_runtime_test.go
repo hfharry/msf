@@ -624,20 +624,15 @@ func TestPolicyRouteCommandsAreIdempotent(t *testing.T) {
 			t.Fatalf("reconcile commands missing %q:\n%s", want, reconcile)
 		}
 	}
-	install := strings.Join(flattenCommandArgs(policyRouteInstallCommands(true)), "\n")
-	for _, want := range []string{
-		"ip rule add fwmark 1 table 100",
-		"ip route replace local 0.0.0.0/0 dev lo table 100",
-		"ip -6 rule add fwmark 1 table 100",
-		"ip -6 route replace local ::/0 dev lo table 100",
-	} {
-		if !strings.Contains(install, want) {
-			t.Fatalf("install commands missing %q:\n%s", want, install)
+	for _, family := range []string{"-4", "-6"} {
+		plan := policyChanges(family, true, "", "")
+		if len(plan) != 2 || strings.Join(plan[0].apply, " ") != "ip "+family+" route add local default dev lo table 100" ||
+			strings.Join(plan[1].apply, " ") != "ip "+family+" rule add fwmark 1 table 100" {
+			t.Fatalf("unexpected install plan: %+v", plan)
 		}
-	}
-	disabledInstall := strings.Join(flattenCommandArgs(policyRouteInstallCommands(false)), "\n")
-	if strings.Contains(disabledInstall, "ip -6") {
-		t.Fatalf("IPv6-disabled install commands must not contain IPv6 policy routes:\n%s", disabledInstall)
+		if len(policyChanges(family, false, "", "")) != 0 {
+			t.Fatal("unexpected changes to disabled family")
+		}
 	}
 	clear := strings.Join(flattenCommandArgs(policyRouteClearCommands()), "\n")
 	for _, want := range []string{

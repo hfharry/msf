@@ -70,6 +70,7 @@ type App struct {
 	requestProcessRestart   func(reason string) error
 	configApplyMu           sync.Mutex
 	networkRuntimeMu        sync.Mutex
+	nftMu                   sync.Mutex
 	networkStateMu          sync.RWMutex
 	networkTransition       string
 	networkLastError        string

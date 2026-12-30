@@ -136,6 +136,31 @@ exec "$REAL_IP" "$@"
 		t.Fatal(err)
 	}
 	failIP("-6 route del")
+	// Also fail the final nft invocation after validation succeeded and
+	// the namespace has actually lost its IPv6 rule and route.
+	nft, err := exec.LookPath("nft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_NFT", nft)
+	const rejectCommit = `#!/bin/sh
+if [ "$1" = "-f" ] && ! ip -6 rule list | grep -q 'lookup 100' &&
+   ! ip -6 route show table all | grep -q 'table 100'; then
+  cat >/dev/null
+  echo rejected-final-commit >&2
+  exit 94
+fi
+exec "$REAL_NFT" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "nft"), []byte(rejectCommit), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := a.applyNFT(ctx); err == nil || !strings.Contains(out, "rejected-final-commit") {
+		t.Fatalf("final commit was not reached: %v %s", err, out)
+	}
+	if err := os.Remove(filepath.Join(bin, "nft")); err != nil {
+		t.Fatal(err)
+	}
 	run("nft", "list", "chain", "inet", "msf", "previous")
 	if run("ip", "-6", "rule", "list") != v6rules || run("ip", "-6", "route", "list", "table", "100") != v6routes {
 		t.Fatal("failed IPv6 removal lost previous routing")
