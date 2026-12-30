@@ -149,3 +149,43 @@ func TestShortCrashesIncreaseDelay(t *testing.T) {
 	}
 	t.Fatal("automatic restart did not launch three children")
 }
+
+func TestFailedManualRestartPreservesPendingRetry(t *testing.T) {
+	a := newTestApp(t)
+	installTestMihomoBinary(t, a, "exec sleep 0.65\n")
+	sm := a.Services
+	defer sm.Shutdown(context.Background())
+	if _, err := sm.Start(t.Context(), "mihomo"); err != nil {
+		t.Fatal(err)
+	}
+	pending := func() bool { sm.mu.Lock(); defer sm.mu.Unlock(); return sm.restartTimers["mihomo"] != nil }
+	end := time.Now().Add(3 * time.Second)
+	for !pending() && time.Now().Before(end) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !pending() {
+		t.Fatal("fixture did not reach retry")
+	}
+	spec, err := sm.spec("mihomo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(spec.Binary, spec.Binary+".unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.Restart(t.Context(), "mihomo"); err == nil || !strings.Contains(err.Error(), "binary not installed") {
+		t.Fatalf("unexpected restart result: %v", err)
+	}
+	installTestMihomoBinary(t, a, "exec sleep 10\n")
+	end = time.Now().Add(5 * time.Second)
+	for !sm.Status("mihomo").Running && time.Now().Before(end) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	desired := a.setting(serviceDesiredKey("mihomo"), "")
+	if desired != "true" {
+		t.Fatalf("unexpected desired value %s", desired)
+	}
+	if !sm.Status("mihomo").Running {
+		t.Errorf("desired=%s, running=false, pending retry=%v after binary restored", desired, pending())
+	}
+}
