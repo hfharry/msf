@@ -189,34 +189,50 @@ func TestFailedManualRestartPreservesPendingRetry(t *testing.T) {
 		t.Errorf("desired=%s, running=false, pending retry=%v after binary restored", desired, pending())
 	}
 }
-func TestMosDNSRejectedTogglePreservesRecord(t *testing.T) {
-	a := newTestApp(t)
-	var rejected atomic.Bool
-	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut && r.URL.Path == "/plugins/cuscn/config/old" {
-			rejected.Store(true)
-			http.Error(w, "fixture", http.StatusServiceUnavailable)
-			return
+
+func TestMosDNSRuleToggleRollback(t *testing.T) {
+	for _, rejectPUT := range []bool{true, false} {
+		name := "cache flush failed"
+		if rejectPUT {
+			name = "update rejected"
 		}
-		_, _ = w.Write([]byte("{}"))
-	}))
-	defer controller.Close()
-	a.setSetting("mosdns_api_endpoint", controller.URL)
-	markMosDNSRunningForTest(t, a)
-	before := mosDNSRuleSource{ID: "review", Name: "old", SourceType: "srs", Type: "cuscn", Enabled: true, Files: "srs/old.srs"}
-	before.ConfigPath = mosDNSRuleSourceConfigRel(before)
-	if err := a.replaceMosDNSRuleSource(before); err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(`{"enabled":false}`))
-	req.SetPathValue("id", before.ID)
-	w := httptest.NewRecorder()
-	a.handleMosDNSRuleSourcePut(w, req)
-	got, ok := a.findMosDNSRuleSource(before.ID)
-	if w.Code != http.StatusConflict || !rejected.Load() {
-		t.Fatalf("fixture not reached, status=%d", w.Code)
-	}
-	if !ok || !got.Enabled {
-		t.Errorf("HTTP %d, PUT rejected, saved record exists=%t enabled=%t, expected enabled=true", w.Code, ok, got.Enabled)
+		t.Run(name, func(t *testing.T) {
+			a := newTestApp(t)
+			var published, flushed atomic.Bool
+			controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut && r.URL.Path == "/plugins/cuscn/config/old" {
+					published.Store(true)
+					if rejectPUT {
+						http.Error(w, "fixture", http.StatusServiceUnavailable)
+						return
+					}
+				}
+				if r.URL.Path == "/plugins/cache_all/flush" {
+					flushed.Store(true)
+					http.Error(w, "fixture", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte("{}"))
+			}))
+			defer controller.Close()
+			a.setSetting("mosdns_api_endpoint", controller.URL)
+			markMosDNSRunningForTest(t, a)
+			before := mosDNSRuleSource{ID: "review", Name: "old", SourceType: "srs", Type: "cuscn", Enabled: true, Files: "srs/old.srs"}
+			before.ConfigPath = mosDNSRuleSourceConfigRel(before)
+			if err := a.replaceMosDNSRuleSource(before); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(`{"enabled":false}`))
+			req.SetPathValue("id", before.ID)
+			w := httptest.NewRecorder()
+			a.handleMosDNSRuleSourcePut(w, req)
+			got, ok := a.findMosDNSRuleSource(before.ID)
+			if w.Code != http.StatusConflict || !published.Load() || flushed.Load() == rejectPUT {
+				t.Fatalf("fixture not reached, status=%d", w.Code)
+			}
+			if !ok || got.Enabled != rejectPUT {
+				t.Errorf("PUT rejected=%t, saved record exists=%t enabled=%t", rejectPUT, ok, got.Enabled)
+			}
+		})
 	}
 }

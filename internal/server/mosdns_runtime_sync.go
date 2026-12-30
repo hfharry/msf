@@ -193,8 +193,8 @@ func (a *App) deleteMosDNSRuleSourceRuntimeWithoutCacheFlush(source mosDNSRuleSo
 }
 
 func (a *App) updateMosDNSRuleSourceRuntime(previous, next mosDNSRuleSource) (mosDNSRuleSource, error) {
-	if !a.Services.Status("mosdns").Running || mosDNSRuleSourceRuntimeIdentity(previous) == mosDNSRuleSourceRuntimeIdentity(next) {
-		return a.syncMosDNSRuleSourceRuntime(next, false)
+	if !a.Services.Status("mosdns").Running {
+		return next, nil
 	}
 	// The handler has already saved next. Restore that record on rejection,
 	// but keep it if only the cache flush after a successful PUT fails.
@@ -212,6 +212,13 @@ func (a *App) updateMosDNSRuleSourceRuntime(previous, next mosDNSRuleSource) (mo
 			}
 		}
 		return previous, cause
+	}
+	if mosDNSRuleSourceRuntimeIdentity(previous) == mosDNSRuleSourceRuntimeIdentity(next) {
+		result, err := a.publishMosDNSRuleSource(next, false)
+		if err != nil {
+			return rollback(err, false)
+		}
+		return result, a.finishMosDNSRuleChange()
 	}
 	var preserved []byte
 	var localPath string
