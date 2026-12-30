@@ -65,6 +65,41 @@ func TestNFTAtomicReload(t *testing.T) {
 	}
 	const first = "table inet msf { chain previous { }\n}\n"
 	const second = "table inet msf { chain replacement { }\n}\n"
+	// Fail a real policy operation while leaving all observations and
+	// compensating commands in the isolated namespace intact.
+	ip, err := exec.LookPath("ip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	t.Setenv("REAL_IP", ip)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	const shim = `#!/bin/sh
+case " $* " in
+  *" $FAIL_IP "*) echo injected-route-error >&2; exit 93 ;;
+esac
+exec "$REAL_IP" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "ip"), []byte(shim), 0755); err != nil {
+		t.Fatal(err)
+	}
+	failIP := func(args string) {
+		t.Helper()
+		t.Setenv("FAIL_IP", args)
+		if err := os.WriteFile(path, []byte(second), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := a.applyNFT(ctx)
+		t.Setenv("FAIL_IP", "none")
+		if err == nil || !strings.Contains(out, "injected-route-error") {
+			t.Fatalf("fault %q did not reach ip: %v %s", args, err, out)
+		}
+	}
+	failIP("rule add")
+	if strings.Contains(run("nft", "list", "tables"), "inet msf") ||
+		strings.Contains(run("ip", "route", "show", "table", "all"), "table 100") {
+		t.Fatal("failed first install left a table or route behind")
+	}
 	apply(first, false)
 	rules := run("ip", "rule", "list")
 	routes := run("ip", "route", "list", "table", "100")
@@ -84,6 +119,26 @@ func TestNFTAtomicReload(t *testing.T) {
 			t.Errorf("policy routes changed after rejection: %s", got)
 		}
 		run("nft", "list", "chain", "inet", "msf", "previous")
+	}
+	if _, err := a.insertSetupSnapshot(SetupConfig{EnableIPv6: true}, true); err != nil {
+		t.Fatal(err)
+	}
+	failIP("-6 rule add")
+	run("nft", "list", "chain", "inet", "msf", "previous")
+	if run("ip", "rule", "list") != rules || run("ip", "route", "list", "table", "100") != routes ||
+		strings.Contains(run("ip", "-6", "route", "show", "table", "all"), "table 100") {
+		t.Fatal("failed IPv6 expansion changed routing")
+	}
+	apply(first, false)
+	v6rules := run("ip", "-6", "rule", "list")
+	v6routes := run("ip", "-6", "route", "list", "table", "100")
+	if _, err := a.insertSetupSnapshot(SetupConfig{EnableIPv6: false}, true); err != nil {
+		t.Fatal(err)
+	}
+	failIP("-6 route del")
+	run("nft", "list", "chain", "inet", "msf", "previous")
+	if run("ip", "-6", "rule", "list") != v6rules || run("ip", "-6", "route", "list", "table", "100") != v6routes {
+		t.Fatal("failed IPv6 removal lost previous routing")
 	}
 	apply("flush ruleset\n"+second, false)
 	apply(second, false)
