@@ -103,6 +103,8 @@ func (a *App) handleMosDNSGeositeRuleDelete(w http.ResponseWriter, r *http.Reque
 }
 
 func (a *App) handleMosDNSGeositeRuleUpdate(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	typ := normalizeMosDNSGeositeType(r.PathValue("type"))
 	name := strings.TrimSpace(r.PathValue("name"))
 	source, ok := a.findMosDNSGeositeSource(typ, name)
@@ -165,6 +167,8 @@ func mosDNSRuleSourceCompatMap(source mosDNSRuleSource, geosite bool) map[string
 }
 
 func (a *App) createCompatRuleSource(req mosDNSRuleSource) (mosDNSRuleSource, int, error) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	req.normalizeForCreate(req.SourceType)
 	if req.Name == "" || req.URL == "" {
 		return req, http.StatusBadRequest, fmt.Errorf("name and url are required")
@@ -240,6 +244,8 @@ func (a *App) createCompatRuleSource(req mosDNSRuleSource) (mosDNSRuleSource, in
 }
 
 func (a *App) handleCompatRuleSourcePut(w http.ResponseWriter, r *http.Request, sourceType string, geosite bool) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	id := r.PathValue("id")
 	current, ok := a.findMosDNSRuleSource(id)
 	if !ok || current.SourceType != sourceType {
@@ -305,6 +311,8 @@ func (a *App) handleCompatRuleSourceDelete(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *App) deleteCompatRuleSource(source mosDNSRuleSource) error {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var preserved []byte
 	var localPath string
 	if source.LocalPath != "" {
@@ -341,6 +349,8 @@ func (a *App) deleteCompatRuleSource(source mosDNSRuleSource) error {
 }
 
 func (a *App) updateCompatRuleSources(w http.ResponseWriter, sourceType string) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var updated []map[string]any
 	var failures []map[string]string
 	for _, source := range a.mosDNSRuleSources() {

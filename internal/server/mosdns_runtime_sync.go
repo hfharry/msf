@@ -3,12 +3,12 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -81,6 +81,22 @@ func (a *App) syncMosDNSRuleSourceRuntime(source mosDNSRuleSource, create bool) 
 		}
 		return source, nil
 	}
+	result, err := a.publishMosDNSRuleSource(source, create)
+	if err != nil {
+		return result, err
+	}
+	return result, a.finishMosDNSRuleChange()
+}
+
+func (a *App) finishMosDNSRuleChange() error {
+	waitForMosDNSRuleSourcePropagation()
+	if err := a.flushMosDNSFrontCaches(); err != nil {
+		return fmt.Errorf("规则源已热同步，但 DNS 缓存清理失败；测试前请手动清理 MosDNS 缓存：%w", err)
+	}
+	return nil
+}
+
+func (a *App) publishMosDNSRuleSource(source mosDNSRuleSource, create bool) (mosDNSRuleSource, error) {
 	if source.SourceType == "adguard" {
 		method := http.MethodPut
 		path := "/plugins/adguard/rules/" + url.PathEscape(source.ID)
@@ -95,7 +111,7 @@ func (a *App) syncMosDNSRuleSourceRuntime(source mosDNSRuleSource, create bool) 
 		}
 		var runtimeSource mosDNSRuleSource
 		if err := a.mosDNSRuntimeJSONRequest(method, path, payload, &runtimeSource); err != nil {
-			return source, fmt.Errorf("规则源已保存到文件，但 MosDNS 热同步失败；请重启 MosDNS 后生效：%w", err)
+			return source, fmt.Errorf("MosDNS 规则源热同步失败：%w", err)
 		}
 		if runtimeSource.ID != "" {
 			runtimeSource.SourceType = "adguard"
@@ -119,15 +135,7 @@ func (a *App) syncMosDNSRuleSourceRuntime(source mosDNSRuleSource, create bool) 
 					return runtimeSource, fmt.Errorf("规则源已下载，但 MosDNS 热同步失败；请重启 MosDNS 后生效：%w", err)
 				}
 			}
-			waitForMosDNSRuleSourcePropagation()
-			if err := a.flushMosDNSFrontCaches(); err != nil {
-				return runtimeSource, fmt.Errorf("规则源已热同步，但 DNS 缓存清理失败；测试前请手动清理 MosDNS 缓存：%w", err)
-			}
 			return runtimeSource, nil
-		}
-		waitForMosDNSRuleSourcePropagation()
-		if err := a.flushMosDNSFrontCaches(); err != nil {
-			return source, fmt.Errorf("规则源已热同步，但 DNS 缓存清理失败；测试前请手动清理 MosDNS 缓存：%w", err)
 		}
 		return source, nil
 	}
@@ -141,15 +149,11 @@ func (a *App) syncMosDNSRuleSourceRuntime(source mosDNSRuleSource, create bool) 
 
 	tag := mosDNSRuleSourcePluginTag(source.Type)
 	if tag == "" {
-		return source, fmt.Errorf("规则源已保存到文件，但类型 %q 不支持热同步；请重启 MosDNS 后生效", source.Type)
+		return source, fmt.Errorf("规则源类型 %q 不支持热同步", source.Type)
 	}
 	path := "/plugins/" + url.PathEscape(tag) + "/config/" + url.PathEscape(source.Name)
 	if err := a.mosDNSRuntimeJSONRequest(http.MethodPut, path, source, nil); err != nil {
-		return source, fmt.Errorf("规则源已保存到文件，但 MosDNS 热同步失败；请重启 MosDNS 后生效：%w", err)
-	}
-	waitForMosDNSRuleSourcePropagation()
-	if err := a.flushMosDNSFrontCaches(); err != nil {
-		return source, fmt.Errorf("规则源已热同步，但 DNS 缓存清理失败；测试前请手动清理 MosDNS 缓存：%w", err)
+		return source, fmt.Errorf("MosDNS 规则源热同步失败：%w", err)
 	}
 	return source, nil
 }
@@ -178,12 +182,12 @@ func (a *App) deleteMosDNSRuleSourceRuntimeWithoutCacheFlush(source mosDNSRuleSo
 	} else {
 		tag := mosDNSRuleSourcePluginTag(source.Type)
 		if tag == "" {
-			return fmt.Errorf("规则源已从文件中删除，但类型 %q 不支持热同步；请重启 MosDNS 后生效", source.Type)
+			return fmt.Errorf("规则源类型 %q 不支持热同步", source.Type)
 		}
 		path = "/plugins/" + url.PathEscape(tag) + "/config/" + url.PathEscape(source.Name)
 	}
 	if err := a.mosDNSRuntimeJSONRequest(http.MethodDelete, path, nil, nil); err != nil {
-		return fmt.Errorf("规则源已从文件中删除，但 MosDNS 热同步失败；请重启 MosDNS 后生效：%w", err)
+		return fmt.Errorf("MosDNS 规则源删除失败：%w", err)
 	}
 	return nil
 }
@@ -192,26 +196,63 @@ func (a *App) updateMosDNSRuleSourceRuntime(previous, next mosDNSRuleSource) (mo
 	if !a.Services.Status("mosdns").Running || mosDNSRuleSourceRuntimeIdentity(previous) == mosDNSRuleSourceRuntimeIdentity(next) {
 		return a.syncMosDNSRuleSourceRuntime(next, false)
 	}
+	// The handler has already saved next. Restore that record on rejection,
+	// but keep it if only the cache flush after a successful PUT fails.
+	rollback := func(cause error, deleted bool) (mosDNSRuleSource, error) {
+		if previous.ConfigPath != "" {
+			if err := a.restoreMosDNSRuleRecord(previous, next); err != nil {
+				cause = errors.Join(cause, fmt.Errorf("恢复旧规则源配置失败: %w", err))
+			}
+		}
+		if deleted {
+			if _, err := a.publishMosDNSRuleSource(previous, false); err != nil {
+				cause = errors.Join(cause, fmt.Errorf("恢复旧运行规则失败: %w", err))
+			} else if err := a.finishMosDNSRuleChange(); err != nil {
+				cause = errors.Join(cause, err)
+			}
+		}
+		return previous, cause
+	}
 	var preserved []byte
 	var localPath string
 	if previous.LocalPath != "" {
-		if path, err := a.safePath(previous.LocalPath); err == nil {
-			localPath = path
-			preserved, _ = os.ReadFile(path)
+		path, err := a.safePath(previous.LocalPath)
+		if err != nil {
+			return rollback(err, false)
+		}
+		localPath = path
+		preserved, err = os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return rollback(err, false)
 		}
 	}
 	if err := a.deleteMosDNSRuleSourceRuntimeWithoutCacheFlush(previous); err != nil {
-		return next, err
+		return rollback(err, false)
 	}
-	if len(preserved) > 0 && localPath != "" {
-		if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
-			return next, err
-		}
-		if err := os.WriteFile(localPath, preserved, 0644); err != nil {
-			return next, err
+	if preserved != nil {
+		if err := atomicWriteAssistantFile(localPath, preserved, 0644); err != nil {
+			return rollback(err, true)
 		}
 	}
-	return a.syncMosDNSRuleSourceRuntime(next, false)
+	result, err := a.publishMosDNSRuleSource(next, false)
+	if err != nil {
+		return rollback(err, true)
+	}
+	return result, a.finishMosDNSRuleChange()
+}
+
+func (a *App) restoreMosDNSRuleRecord(previous, next mosDNSRuleSource) error {
+	items, err := a.readMosDNSRuleSourceConfig(previous.ConfigPath, previous.SourceType)
+	if err != nil {
+		return err
+	}
+	for i, item := range items {
+		if item.ID == next.ID && item.Name == next.Name {
+			items[i] = previous
+			return a.writeMosDNSRuleSourceConfig(previous.ConfigPath, items)
+		}
+	}
+	return fmt.Errorf("rule source %q changed during rollback", next.Name)
 }
 
 func mosDNSRuleSourceRuntimeIdentity(source mosDNSRuleSource) string {
