@@ -1784,7 +1784,7 @@ func (a *App) prepareMihomoMetaSwitchDefaultConfig() (*mihomoCoreSwitchConfigSna
 	return snapshot, nil
 }
 
-func (a *App) restoreMihomoCoreSwitchConfig(snapshot *mihomoCoreSwitchConfigSnapshot, restart bool) error {
+func (a *App) restoreMihomoCoreSwitchConfig(snapshot *mihomoCoreSwitchConfigSnapshot) error {
 	if snapshot == nil {
 		return nil
 	}
@@ -1800,25 +1800,21 @@ func (a *App) restoreMihomoCoreSwitchConfig(snapshot *mihomoCoreSwitchConfigSnap
 			return err
 		}
 	}
-	a.setMihomoConfigMode(snapshot.Mode)
-	a.setSetting(mihomoAppliedUserConfigKey, snapshot.AppliedPath)
-	if restart && a.Services.Status("mihomo").Running {
-		if _, err := a.Services.Restart(context.Background(), "mihomo"); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := a.DB.Exec(`insert or replace into settings(key,value,updated_at) values(?,?,?),(?,?,?)`,
+		mihomoConfigModeKey, snapshot.Mode, time.Now(), mihomoAppliedUserConfigKey, snapshot.AppliedPath, time.Now())
+	return err
 }
 
 // mihomoCoreSwitchOps decouples the core switch transaction from the live
 // service manager and controller so it can be exercised deterministically in
 // tests without touching a real running Mihomo process.
 type mihomoCoreSwitchOps struct {
-	Running     func() bool
-	Restart     func(context.Context) error
-	Probe       func() error
-	CurrentCore func() string
-	PersistCore func(string) error
+	Running       func() bool
+	Restart       func(context.Context) error
+	Probe         func() error
+	CurrentCore   func() string
+	PersistCore   func(string) error
+	RestoreConfig func() error
 }
 
 func (a *App) defaultMihomoCoreSwitchOps() mihomoCoreSwitchOps {
@@ -1889,7 +1885,7 @@ func (a *App) handleMihomoCoreSwitch(w http.ResponseWriter, r *http.Request) {
 		a.setMihomoCoreSwitchState(target, "switching", event.Progress, "")
 	})
 	if err != nil {
-		if restoreErr := a.restoreMihomoCoreSwitchConfig(configSnapshot, false); restoreErr != nil {
+		if restoreErr := a.restoreMihomoCoreSwitchConfig(configSnapshot); restoreErr != nil {
 			err = fmt.Errorf("%w; restore previous config: %v", err, restoreErr)
 		}
 		a.setMihomoCoreSwitchState(target, "failed", 0, err.Error())
@@ -1897,9 +1893,17 @@ func (a *App) handleMihomoCoreSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer candidate.cleanup()
-	result, err := a.switchMihomoCore(switchCtx, target, candidate)
+	ops := a.defaultMihomoCoreSwitchOps()
+	// Rollback must restore the Smart configuration before restarting the old core.
+	// Earlier failures (e.g. validation) leave the snapshot for the handler.
+	ops.RestoreConfig = func() error {
+		snapshot := configSnapshot
+		configSnapshot = nil
+		return a.restoreMihomoCoreSwitchConfig(snapshot)
+	}
+	result, err := a.switchMihomoCoreWithOps(switchCtx, target, candidate, ops)
 	if err != nil {
-		if restoreErr := a.restoreMihomoCoreSwitchConfig(configSnapshot, true); restoreErr != nil {
+		if restoreErr := a.restoreMihomoCoreSwitchConfig(configSnapshot); restoreErr != nil {
 			err = fmt.Errorf("%w; restore previous config: %v", err, restoreErr)
 		}
 		a.setMihomoCoreSwitchState(target, "failed", 0, err.Error())
@@ -1943,10 +1947,6 @@ func mihomoCoreReleaseSource(coreType string) string {
 	return "MetaCubeX/mihomo · stable"
 }
 
-func (a *App) switchMihomoCore(ctx context.Context, target string, candidate mihomoCoreCandidate) (mihomoCoreSwitchResult, error) {
-	return a.switchMihomoCoreWithOps(ctx, target, candidate, a.defaultMihomoCoreSwitchOps())
-}
-
 func (a *App) switchMihomoCoreWithOps(ctx context.Context, target string, candidate mihomoCoreCandidate, ops mihomoCoreSwitchOps) (mihomoCoreSwitchResult, error) {
 	res := mihomoCoreSwitchResult{}
 	from := ops.CurrentCore()
@@ -1965,61 +1965,98 @@ func (a *App) switchMihomoCoreWithOps(ctx context.Context, target string, candid
 
 	wasRunning := ops.Running()
 	hadPrevious := false
-	prevBinary := filepath.Join(a.DataDir, "data", "mihomo-core-switch-backup")
-	_ = os.Remove(prevBinary)
+	// A later switch must never overwrite a backup left by a failed recovery.
+	var prevBinary string
 	targetBinary := a.componentTarget("mihomo")
 	if _, err := os.Stat(targetBinary); err == nil {
+		backup, err := os.CreateTemp(filepath.Join(a.DataDir, "data"), "mihomo-core-switch-backup-*")
+		if err != nil {
+			return res, fmt.Errorf("create core backup: %w", err)
+		}
+		prevBinary = backup.Name()
+		if err := backup.Close(); err != nil {
+			_ = os.Remove(prevBinary)
+			return res, fmt.Errorf("close core backup: %w", err)
+		}
 		if err := copyFile(targetBinary, prevBinary, 0755); err != nil {
+			_ = os.Remove(prevBinary)
 			return res, fmt.Errorf("back up current core binary: %w", err)
 		}
 		hadPrevious = true
+	} else if !os.IsNotExist(err) {
+		return res, fmt.Errorf("inspect current core binary: %w", err)
+	}
+
+	rollback := func(cause error) error {
+		if err := a.rollbackMihomoCoreSwitch(targetBinary, prevBinary, hadPrevious, from, wasRunning, ops); err != nil {
+			if hadPrevious {
+				return fmt.Errorf("%w; rollback failed (backup %s): %w", cause, prevBinary, err)
+			}
+			return fmt.Errorf("%w; rollback failed: %w", cause, err)
+		}
+		return cause
 	}
 
 	if err := a.replaceMihomoBinary(candidate.Binary, targetBinary); err != nil {
-		a.rollbackMihomoCoreSwitch(targetBinary, prevBinary, hadPrevious, from, wasRunning, ops)
-		return res, fmt.Errorf("replace core binary: %w", err)
+		return res, rollback(fmt.Errorf("replace core binary: %w", err))
 	}
 
 	// Restart and probe the controller when it was previously running so we
 	// confirm the swapped core is healthy before committing the switch.
 	if wasRunning {
 		if err := ops.Restart(ctx); err != nil {
-			a.rollbackMihomoCoreSwitch(targetBinary, prevBinary, hadPrevious, from, wasRunning, ops)
-			return res, fmt.Errorf("restart mihomo after switch: %w", err)
+			return res, rollback(fmt.Errorf("restart mihomo after switch: %w", err))
 		}
 		res.Restarted = true
 		if err := ops.Probe(); err != nil {
-			a.rollbackMihomoCoreSwitch(targetBinary, prevBinary, hadPrevious, from, wasRunning, ops)
-			return res, fmt.Errorf("mihomo controller probe after switch: %w", err)
+			return res, rollback(fmt.Errorf("mihomo controller probe after switch: %w", err))
 		}
 		res.ControllerOK = true
 	}
 
 	// Persist the new core type only after the whole switch succeeded.
 	if err := ops.PersistCore(target); err != nil {
-		a.rollbackMihomoCoreSwitch(targetBinary, prevBinary, hadPrevious, from, wasRunning, ops)
-		return res, fmt.Errorf("persist %s core: %w", target, err)
+		return res, rollback(fmt.Errorf("persist %s core: %w", target, err))
 	}
 
-	_ = os.Remove(prevBinary)
+	if hadPrevious {
+		_ = os.Remove(prevBinary)
+	}
 	return res, nil
 }
 
-func (a *App) rollbackMihomoCoreSwitch(targetBinary, prevBinary string, hadPrevious bool, prevCore string, wasRunning bool, ops mihomoCoreSwitchOps) {
+func (a *App) rollbackMihomoCoreSwitch(targetBinary, prevBinary string, hadPrevious bool, prevCore string, wasRunning bool, ops mihomoCoreSwitchOps) error {
 	if hadPrevious {
-		if err := copyFile(prevBinary, targetBinary, 0755); err == nil {
-			_ = os.Chmod(targetBinary, 0755)
+		if err := copyFile(prevBinary, targetBinary, 0755); err != nil {
+			return fmt.Errorf("restore previous binary: %w", err)
 		}
-	} else {
-		_ = os.Remove(targetBinary)
+	} else if err := os.Remove(targetBinary); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove replacement binary: %w", err)
 	}
-	_ = os.Remove(prevBinary)
+	if ops.RestoreConfig != nil {
+		if err := ops.RestoreConfig(); err != nil {
+			return fmt.Errorf("restore previous config: %w", err)
+		}
+	}
 	if ops.PersistCore != nil {
-		_ = ops.PersistCore(prevCore)
+		if err := ops.PersistCore(prevCore); err != nil {
+			return fmt.Errorf("restore previous core setting: %w", err)
+		}
 	}
-	if wasRunning && ops.Restart != nil {
-		_ = ops.Restart(context.Background())
+	if hadPrevious && wasRunning && ops.Restart != nil {
+		if err := ops.Restart(context.Background()); err != nil {
+			return fmt.Errorf("restart previous core: %w", err)
+		}
+		if ops.Probe != nil {
+			if err := ops.Probe(); err != nil {
+				return fmt.Errorf("probe previous core: %w", err)
+			}
+		}
 	}
+	if hadPrevious {
+		return os.Remove(prevBinary)
+	}
+	return nil
 }
 
 func (a *App) replaceMihomoBinary(src, target string) error {
