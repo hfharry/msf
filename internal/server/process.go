@@ -22,12 +22,9 @@ type ServiceManager struct {
 	app   *App
 	mu    sync.Mutex
 	procs map[string]*exec.Cmd
-	// restart bookkeeping: one auto-restart loop per service, plus how long
-	// the previous instance stayed alive so crash loops back off instead of
-	// spinning.
-	restartLoops map[string]bool
-	startedAt    map[string]time.Time
-	lastBackoff  map[string]time.Duration
+	// Each pending timer belongs to a single service and is invalidated by a stop.
+	restartTimers map[string]*time.Timer
+	lastBackoff   map[string]time.Duration
 	// deliberateStop marks services being stopped on purpose (Stop/Restart/
 	// StopAll).  StopAll stops without flipping the persisted desired state,
 	// so the waiter cannot rely on "desired" alone to tell an accidental
@@ -69,8 +66,7 @@ func NewServiceManager(app *App) *ServiceManager {
 	return &ServiceManager{
 		app:            app,
 		procs:          map[string]*exec.Cmd{},
-		restartLoops:   map[string]bool{},
-		startedAt:      map[string]time.Time{},
+		restartTimers:  map[string]*time.Timer{},
 		lastBackoff:    map[string]time.Duration{},
 		deliberateStop: map[string]bool{},
 	}
@@ -113,6 +109,13 @@ func (sm *ServiceManager) Status(name string) ServiceStatus {
 func (sm *ServiceManager) Start(ctx context.Context, name string) (ServiceStatus, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+	return sm.startLocked(ctx, normalizeServiceName(name))
+}
+
+func (sm *ServiceManager) startLocked(ctx context.Context, name string) (ServiceStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return sm.Status(name), err
+	}
 	if sm.shuttingDown {
 		return sm.Status(name), errors.New("service manager is shutting down")
 	}
@@ -167,52 +170,48 @@ func (sm *ServiceManager) Start(ctx context.Context, name string) (ServiceStatus
 		stderr.Close()
 		return sm.Status(name), err
 	}
+	if err := atomicWriteAssistantFile(spec.PIDFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644); err != nil {
+		// No waiter owns this child yet. Reap it before releasing the start lock.
+		killErr := cmd.Process.Kill()
+		_ = cmd.Wait()
+		stdout.Close()
+		stderr.Close()
+		return sm.Status(name), fmt.Errorf("record %s PID: %w", name, errors.Join(err, killErr))
+	}
 	sm.procs[name] = cmd
-	sm.startedAt[name] = time.Now()
-	_ = os.WriteFile(spec.PIDFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644)
-	startedAt := sm.startedAt[name]
+	delete(sm.deliberateStop, name)
+	startedAt := time.Now()
 	waitDone := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
+		uptime := time.Since(startedAt)
 		stdout.Close()
 		stderr.Close()
 		close(waitDone)
 		sm.mu.Lock()
-		if sm.procs[name] == cmd {
-			delete(sm.procs, name)
+		defer sm.mu.Unlock()
+		// A restart may already have installed a replacement while we waited.
+		if sm.procs[name] != cmd {
+			return
 		}
-		delete(sm.startedAt, name)
+		delete(sm.procs, name)
 		removePIDFileIfMatches(spec.PIDFile, cmd.Process.Pid)
-		// A death while the service is still desired (service.<name>.enabled)
-		// and not part of a deliberate stop is an accident: pkill, OOM, kernel
-		// panic of the child — revive it with backoff.  Stop/Restart/StopAll mark
-		// deliberateStop first (StopAll keeps the desired state "true" on
-		// purpose, so desired alone cannot make this call).  Backoff resets only
-		// after a process survived autoRestartStableUptime — quick successive
-		// deaths keep the escalated interval from the previous loop.
 		deliberate := sm.deliberateStop[name]
 		delete(sm.deliberateStop, name)
-		revive := !deliberate && !sm.shuttingDown && sm.app.setting(serviceDesiredKey(name), "") == "true"
-		if !revive || time.Since(startedAt) >= autoRestartStableUptime {
-			sm.lastBackoff[name] = 0
+		if deliberate || sm.shuttingDown || sm.app.setting(serviceDesiredKey(name), "") != "true" {
+			return
 		}
-		alreadyLooping := sm.restartLoops[name]
-		if revive && !alreadyLooping {
-			sm.restartLoops[name] = true
+		if uptime >= autoRestartStableUptime {
+			delete(sm.lastBackoff, name)
 		}
-		sm.mu.Unlock()
-		if revive && !alreadyLooping {
-			go sm.autoRestartLoop(name)
-		}
+		sm.scheduleRestartLocked(name)
 	}()
 	timer := time.NewTimer(300 * time.Millisecond)
 	exitedDuringStartup := false
 	select {
 	case <-waitDone:
 		exitedDuringStartup = true
-		if !timer.Stop() {
-			<-timer.C
-		}
+		timer.Stop()
 	case <-timer.C:
 		select {
 		case <-waitDone:
@@ -222,10 +221,6 @@ func (sm *ServiceManager) Start(ctx context.Context, name string) (ServiceStatus
 	}
 	st := sm.Status(name)
 	if !exitedDuringStartup && st.Running {
-		// A successful start invalidates any lingering stop intent (e.g.
-		// StopAll of an already-dead process leaves one behind) so future
-		// accidental deaths still auto-revive.  Start holds sm.mu already.
-		delete(sm.deliberateStop, name)
 		sm.setDesired(name, true)
 		sm.app.afterServiceStart(name)
 		return st, nil
@@ -255,6 +250,10 @@ func (sm *ServiceManager) Stop(ctx context.Context, name string) (ServiceStatus,
 func (sm *ServiceManager) stop(ctx context.Context, name string, persistDesired bool) (ServiceStatus, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+	return sm.stopLocked(ctx, normalizeServiceName(name), persistDesired)
+}
+
+func (sm *ServiceManager) stopLocked(ctx context.Context, name string, persistDesired bool) (ServiceStatus, error) {
 	spec, err := sm.spec(name)
 	if err != nil {
 		return sm.Status(name), err
@@ -262,6 +261,11 @@ func (sm *ServiceManager) stop(ctx context.Context, name string, persistDesired 
 	// Mark the intent before signaling so the exit waiter treats the death
 	// as deliberate and never queues an auto-restart — even when the desired
 	// state intentionally stays "true" (StopAll / restart flows).
+	if timer := sm.restartTimers[name]; timer != nil {
+		timer.Stop()
+		delete(sm.restartTimers, name)
+	}
+	delete(sm.lastBackoff, name)
 	sm.deliberateStop[name] = true
 	pid := readPID(spec.PIDFile)
 	if pid <= 0 {
@@ -317,8 +321,20 @@ func (sm *ServiceManager) stop(ctx context.Context, name string, persistDesired 
 }
 
 func (sm *ServiceManager) Restart(ctx context.Context, name string) (ServiceStatus, error) {
-	_, _ = sm.stop(ctx, name, false)
-	return sm.Start(ctx, name)
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	name = normalizeServiceName(name)
+	if err := ctx.Err(); err != nil {
+		return sm.Status(name), err
+	}
+	st, err := sm.stopLocked(ctx, name, false)
+	if err != nil {
+		// A signal may already have arrived. Keep recovery enabled if the
+		// service was still desired and exits after the caller gives up.
+		delete(sm.deliberateStop, name)
+		return st, err
+	}
+	return sm.startLocked(ctx, name)
 }
 
 func (sm *ServiceManager) StopAll(ctx context.Context) error {
@@ -359,57 +375,38 @@ func (sm *ServiceManager) StartEnabled(ctx context.Context) []string {
 	return errs
 }
 
-// autoRestartLoop revives a service that died while still desired.  The
-// backoff starts from whatever the previous crash loop escalated to and
-// doubles on every failed revival attempt up to autoRestartMaxBackoff; it
-// resets once a process survives autoRestartStableUptime.  The loop exits as
-// soon as the service is no longer desired, is already running again (e.g.
-// a concurrent manual start), or a start succeeds.
-func (sm *ServiceManager) autoRestartLoop(name string) {
-	defer func() {
-		sm.mu.Lock()
-		delete(sm.restartLoops, name)
-		sm.mu.Unlock()
-	}()
-	sm.mu.Lock()
-	backoff := sm.lastBackoff[name]
-	if backoff < autoRestartInitialBackoff {
-		backoff = autoRestartInitialBackoff
+// A failed launch and an exit just beyond the startup window share one
+// escalation sequence. The waiter and the timer can both observe a failed
+// launch, so only the first to schedule the retry advances the delay.
+func (sm *ServiceManager) scheduleRestartLocked(name string) {
+	if sm.shuttingDown || sm.restartTimers[name] != nil {
+		return
 	}
-	sm.mu.Unlock()
-	for {
-		timer := time.NewTimer(backoff)
-		<-timer.C
+	delay := min(autoRestartMaxBackoff, max(autoRestartInitialBackoff, sm.lastBackoff[name]*2))
+	sm.lastBackoff[name] = delay
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
 		sm.mu.Lock()
-		shuttingDown := sm.shuttingDown
-		sm.mu.Unlock()
-		if shuttingDown {
+		defer sm.mu.Unlock()
+		if sm.restartTimers[name] != timer {
 			return
 		}
-		if sm.app.setting(serviceDesiredKey(name), "") != "true" {
+		delete(sm.restartTimers, name)
+		if sm.shuttingDown || sm.app.setting(serviceDesiredKey(name), "") != "true" || sm.Status(name).Running {
 			return
 		}
-		if sm.Status(name).Running {
-			return
-		}
-		if _, err := sm.Start(context.Background(), name); err == nil {
-			sm.app.LogInfo("server/process.go", "子服务意外退出后已自动重启", map[string]any{
-				"service": name, "waited": backoff.String(),
-			})
-			return
-		} else {
+		if _, err := sm.startLocked(context.Background(), name); err != nil {
+			sm.scheduleRestartLocked(name)
 			sm.app.LogError("server/process.go", "子服务自动重启失败，继续退避重试", map[string]any{
-				"service": name, "error": err.Error(), "next_wait": (backoff * 2).String(),
+				"service": name, "error": err.Error(), "next_wait": sm.lastBackoff[name].String(),
 			})
+			return
 		}
-		backoff *= 2
-		if backoff > autoRestartMaxBackoff {
-			backoff = autoRestartMaxBackoff
-		}
-		sm.mu.Lock()
-		sm.lastBackoff[name] = backoff
-		sm.mu.Unlock()
-	}
+		sm.app.LogInfo("server/process.go", "子服务意外退出后已自动重启", map[string]any{
+			"service": name, "waited": delay.String(),
+		})
+	})
+	sm.restartTimers[name] = timer
 }
 
 func (sm *ServiceManager) setDesired(name string, enabled bool) {
