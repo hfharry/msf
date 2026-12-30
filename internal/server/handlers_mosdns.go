@@ -1994,8 +1994,17 @@ func (a *App) setting(key, fallback string) string {
 	return fallback
 }
 
-func (a *App) setSetting(key, value string) {
-	_, _ = a.DB.Exec(`insert or replace into settings(key,value,updated_at) values(?,?,?)`, key, value, time.Now())
+func (a *App) setSetting(key, value string) error {
+	a.settingsWriteMu.Lock()
+	defer a.settingsWriteMu.Unlock()
+	_, err := a.DB.Exec(`insert or replace into settings(key,value,updated_at) values(?,?,?)`, key, value, time.Now())
+	if err == nil {
+		a.cacheSetting(key, value)
+	}
+	return err
+}
+
+func (a *App) cacheSetting(key, value string) {
 	// Keep in-memory copies coherent: renderNFT runs inside factory-reset
 	// transactions that hold the single sqlite connection, so these cached
 	// readers must never fall back to the DB.

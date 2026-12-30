@@ -177,19 +177,19 @@ func (a *App) migrateGitHubTokenStorage() error {
 }
 
 func (a *App) saveGitHubToken(token string) error {
+	return a.writeSettingsAtomic(map[string]string{settingGitHubToken: token})
+}
+
+func (a *App) saveGitHubTokenTx(tx *sql.Tx, token string) error {
 	token = strings.TrimSpace(token)
 	if token == "" {
-		return a.clearGitHubToken()
+		_, err := tx.Exec(`delete from settings where key in (?,?,?)`, settingGitHubToken, settingGitHubTokenCiphertext, settingGitHubTokenNonce)
+		return err
 	}
 	cipherText, nonce, err := a.encryptAssistantSecret(token)
 	if err != nil {
 		return err
 	}
-	tx, err := a.DB.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	now := time.Now()
 	for key, value := range map[string]string{
 		settingGitHubTokenCiphertext: base64.RawStdEncoding.EncodeToString(cipherText),
@@ -199,15 +199,12 @@ func (a *App) saveGitHubToken(token string) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`delete from settings where key=?`, settingGitHubToken); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = tx.Exec(`delete from settings where key=?`, settingGitHubToken)
+	return err
 }
 
 func (a *App) clearGitHubToken() error {
-	_, err := a.DB.Exec(`delete from settings where key in (?,?,?)`, settingGitHubToken, settingGitHubTokenCiphertext, settingGitHubTokenNonce)
-	return err
+	return a.saveGitHubToken("")
 }
 
 // githubToken returns the optional Personal Access Token used for

@@ -69,6 +69,7 @@ type App struct {
 	operations              *operationController
 	requestProcessRestart   func(reason string) error
 	configApplyMu           sync.Mutex
+	settingsWriteMu         sync.Mutex
 	networkRuntimeMu        sync.Mutex
 	networkStateMu          sync.RWMutex
 	networkTransition       string

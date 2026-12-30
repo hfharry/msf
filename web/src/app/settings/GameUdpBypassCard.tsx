@@ -48,8 +48,12 @@ export function GameUdpBypassCard({ showToast }: { showToast: (message: string) 
         method: "PUT",
         body: JSON.stringify({ "network.china_udp_bypass": next ? "true" : "false" }),
       });
-      if (payload?.nft_refresh_error) {
+      if (payload?.nft_state_error) {
+        showToast("防火墙已刷新，但未能保存重启后的启用状态");
+      } else if (payload?.nft_refresh_error) {
         showToast(`开关已保存，但防火墙热更新失败（${payload.nft_refresh_error}）；重启服务后生效`);
+      } else if (!payload?.nft_refreshed) {
+        showToast("国内 UDP 直连设置已保存，当前模式未刷新防火墙");
       } else {
         showToast(next ? "国内 UDP 直连已开启（即时生效）" : "国内 UDP 直连已关闭（即时生效）");
       }
@@ -79,7 +83,9 @@ export function GameUdpBypassCard({ showToast }: { showToast: (message: string) 
       const joined = normalized.join(", ");
       setPorts(joined);
       setDefaultPorts(false);
-      if (payload?.nft_refresh_error) {
+      if (payload?.nft_state_error) {
+        showToast("防火墙已刷新，但未能保存重启后的启用状态");
+      } else if (payload?.nft_refresh_error) {
         showToast(`端口已保存，但防火墙热更新失败（${payload.nft_refresh_error}）；重启服务后生效`);
       } else {
         showToast(payload?.nft_refreshed ? "游戏 UDP 直连端口已保存并即时生效" : "游戏 UDP 直连端口已保存");
