@@ -95,6 +95,10 @@ exec "$REAL_IP" "$@"
 			t.Fatalf("fault %q did not reach ip: %v %s", args, err, out)
 		}
 	}
+	apply("define ports = { 443 }\n", true)
+	if strings.Contains(run("nft", "list", "tables"), "inet msf") || strings.Contains(run("ip", "rule", "list"), "lookup 100") {
+		t.Fatal("incomplete first install changed active state")
+	}
 	failIP("rule add")
 	if strings.Contains(run("nft", "list", "tables"), "inet msf") ||
 		strings.Contains(run("ip", "route", "show", "table", "all"), "table 100") {
@@ -170,7 +174,7 @@ exec "$REAL_NFT" "$@"
 	apply("flush ruleset\n"+second, false)
 	apply(second, false)
 	table := run("nft", "list", "table", "inet", "msf")
-	if strings.Contains(table, "previous") || strings.Count(table, "chain replacement") != 1 {
+	if strings.Contains(table, "__msf_reload_check") || strings.Contains(table, "previous") || strings.Count(table, "chain replacement") != 1 {
 		t.Fatalf("unexpected reloaded table: %s", table)
 	}
 	if got := run("ip", "rule", "list"); got != rules {

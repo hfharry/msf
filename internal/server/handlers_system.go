@@ -467,6 +467,10 @@ func (a *App) applyNFT(ctx context.Context) (string, error) {
 	// nft commits a file as one batch. The idempotent add also makes the
 	// delete valid on first install, without requiring the newer destroy verb.
 	batch := "add table inet msf\ndelete table inet msf\n" + config
+	// A valid file can contain only definitions or a different table.
+	// Require the replacement to exist in this transaction. The temporary
+	// chain never becomes visible, and create rejects a name collision.
+	batch += "\ncreate chain inet msf __msf_reload_check\ndelete chain inet msf __msf_reload_check\n"
 	var output bytes.Buffer
 	nft := func(ctx context.Context, args ...string) error {
 		out, err := combinedOutputWithInput(ctx, 8*time.Second, strings.NewReader(batch), "nft", args...)
