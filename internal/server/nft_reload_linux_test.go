@@ -107,6 +107,8 @@ exec "$REAL_IP" "$@"
 		t.Fatal("missing initial policy routing")
 	}
 	for _, rejected := range []string{
+		"define ports = { 443 }\n",
+		"table inet alternate { }\n",
 		"table inet msf { invalid syntax here }\n",
 		second + "add rule inet msf replacement jump missing_chain\n",
 		"#!/usr/sbin/nft -f\nflush ruleset\n# no replacement\n",
