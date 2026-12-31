@@ -4,25 +4,13 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - "macos/MSFMenuBar/**"
-      - "cmd/msf/**"
-      - "internal/**"
-      - "web/**"
-      - "go.mod"
-      - "go.sum"
-      - "Makefile"
+      - "macos/**"
       - ".github/workflows/macos-menu-bar.yml"
   push:
     branches:
       - "main"
     paths:
-      - "macos/MSFMenuBar/**"
-      - "cmd/msf/**"
-      - "internal/**"
-      - "web/**"
-      - "go.mod"
-      - "go.sum"
-      - "Makefile"
+      - "macos/**"
       - ".github/workflows/macos-menu-bar.yml"
 
 permissions:

@@ -57,3 +57,19 @@ func TestUpdateRuntimeRejectsMismatchedSHA256BeforeRunningInstallScript(t *testi
 		t.Fatal("install.sh must NOT execute when tarball SHA-256 verification fails")
 	}
 }
+
+func TestDefaultGitHubRepoRespectsBuildDefaultAndEnvOverride(t *testing.T) {
+	oldSlug := defaultGitHubRepoSlug
+	t.Cleanup(func() { defaultGitHubRepoSlug = oldSlug })
+
+	t.Setenv("MSF_GITHUB_REPO", "")
+	defaultGitHubRepoSlug = "hfharry/msf"
+	if got := defaultGitHubRepo(); got != "hfharry/msf" {
+		t.Fatalf("expected defaultGitHubRepoSlug override hfharry/msf, got %q", got)
+	}
+
+	t.Setenv("MSF_GITHUB_REPO", "custom-owner/msf-fork")
+	if got := defaultGitHubRepo(); got != "custom-owner/msf-fork" {
+		t.Fatalf("expected MSF_GITHUB_REPO override, got %q", got)
+	}
+}

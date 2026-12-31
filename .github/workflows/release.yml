@@ -1,4 +1,4 @@
-name: Release assets
+name: Release assets (Linux tarball / systemd)
 
 on:
   push:
@@ -81,16 +81,19 @@ jobs:
       - name: Install frontend dependencies
         run: npm --prefix web ci
 
-      - name: Test source
+      - name: Validate source
         run: |
-          go test ./...
+          go vet ./...
+          CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./...
+          npm --prefix web test
           npm --prefix web run check
 
-      - name: Build and verify Linux, Unraid, and fnOS assets
+      - name: Build and verify Linux tarball/systemd assets
         run: |
-          make release-assets \
+          make verify-release-source linux-release-assets \
             VERSION=${{ needs.source.outputs.version }} \
             RELEASE_TAG=${{ needs.source.outputs.tag }} \
+            GITHUB_REPO=${{ github.repository }} \
             BUILD_TIME=${{ needs.source.outputs.build_time }}
 
       - name: Prepare TUN smoke-test host
@@ -108,27 +111,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${{ needs.source.outputs.version }}"
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          mkdir -p "$tmp/unraid" "$tmp/fnos-x86" "$tmp/fnos-arm" "$tmp/fnos-x86-app" "$tmp/fnos-arm-app"
-          tar -xJf "dist/unraid/msf-${version}-x86_64-1.txz" -C "$tmp/unraid"
-          tar -xzf "dist/msf_${version}_x86.fpk" -C "$tmp/fnos-x86"
-          tar -xzf "dist/msf_${version}_arm.fpk" -C "$tmp/fnos-arm"
-          tar -xzf "$tmp/fnos-x86/app.tgz" -C "$tmp/fnos-x86-app"
-          tar -xzf "$tmp/fnos-arm/app.tgz" -C "$tmp/fnos-arm-app"
-          binaries=(
-            "dist/msf-linux-amd64"
-            "dist/msf-linux-arm64"
-            "$tmp/unraid/usr/local/emhttp/plugins/msf/bin/msf"
-            "$tmp/fnos-x86-app/msf"
-            "$tmp/fnos-arm-app/msf"
-          )
-          for binary in "${binaries[@]}"; do
+          for binary in dist/msf-linux-amd64 dist/msf-linux-arm64; do
             sudo -E unshare --net -- scripts/release/smoke-factory-reset.sh "$binary"
           done
 
-      - name: Upload Linux, Unraid, and fnOS assets
+      - name: Upload Linux tarball/systemd assets
         uses: actions/upload-artifact@v4
         with:
           name: release-linux-assets
@@ -139,85 +126,11 @@ jobs:
             dist/msf-linux-amd64.tar.gz.sha256
             dist/msf-linux-arm64.tar.gz
             dist/msf-linux-arm64.tar.gz.sha256
-            dist/unraid/msf-${{ needs.source.outputs.version }}-x86_64-1.txz
-            dist/unraid/msf-${{ needs.source.outputs.version }}-x86_64-1.txz.sha256
-            dist/unraid/msf.plg
-            dist/unraid/msf.plg.sha256
-            dist/msf_${{ needs.source.outputs.version }}_x86.fpk
-            dist/msf_${{ needs.source.outputs.version }}_x86.fpk.sha256
-            dist/msf_${{ needs.source.outputs.version }}_arm.fpk
-            dist/msf_${{ needs.source.outputs.version }}_arm.fpk.sha256
-
-  macos-assets:
-    needs: source
-    runs-on: macos-15
-    steps:
-      - name: Checkout exact tag
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Test macOS source
-        run: |
-          go test ./...
-          npm --prefix web ci
-          npm --prefix web run check
-          make macos-app-test XCODE_DEVELOPER_DIR="$(xcode-select -p)"
-
-      - name: Reclaim macOS packaging space
-        shell: bash
-        run: |
-          set -euo pipefail
-          df -h .
-          rm -rf \
-            macos/MSFMenuBar/.build \
-            macos/MSFMenuBar/DerivedData \
-            web/node_modules
-          df -h .
-
-      - name: Build and package unsigned macOS beta assets
-        run: |
-          echo "::warning::The macOS Beta is intentionally unsigned and uses the legacy administrator installer."
-          make macos-release-assets \
-            VERSION=${{ needs.source.outputs.version }} \
-            RELEASE_TAG=${{ needs.source.outputs.tag }} \
-            BUILD_TIME=${{ needs.source.outputs.build_time }} \
-            MACOS_BUILD_NUMBER=${GITHUB_RUN_NUMBER} \
-            XCODE_DEVELOPER_DIR="$(xcode-select -p)"
-
-      - name: Upload unsigned macOS beta assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos-assets
-          if-no-files-found: error
-          retention-days: 7
-          path: |
-            dist/macos/MSF-${{ needs.source.outputs.version }}-macos-universal-unsigned.dmg
-            dist/macos/MSF-${{ needs.source.outputs.version }}-macos-universal-unsigned.dmg.sha256
-            dist/macos/MSF-${{ needs.source.outputs.version }}-macos-universal-unsigned.zip
-            dist/macos/MSF-${{ needs.source.outputs.version }}-macos-universal-unsigned.zip.sha256
 
   publish:
     needs:
       - source
       - linux-assets
-      - macos-assets
     runs-on: ubuntu-latest
     steps:
       - name: Checkout exact tag
@@ -225,66 +138,39 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download Linux, Unraid, and fnOS assets
+      - name: Download Linux assets
         uses: actions/download-artifact@v4
         with:
           name: release-linux-assets
           path: dist
 
-      - name: Download macOS assets
-        uses: actions/download-artifact@v4
-        with:
-          name: release-macos-assets
-          path: dist/macos
-
-      - name: Publish immutable GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          version="${{ needs.source.outputs.version }}"
           notes_file="dist/release-notes.md"
           awk -v tag="${{ needs.source.outputs.tag }}" '
             index($0, "## " tag " - ") == 1 { capture=1 }
             capture && printed && /^## v/ { exit }
             capture { print; printed=1 }
-          ' CHANGELOG.md > "$notes_file"
-          test -s "$notes_file"
+          ' CHANGELOG.md > "$notes_file" || true
+          if [[ ! -s "$notes_file" ]]; then
+            printf '## %s\n\nLinux tarball / systemd release (`amd64` / `arm64`).\n' "${{ needs.source.outputs.tag }}" > "$notes_file"
+          fi
           assets=(
             "dist/msf-linux-amd64.tar.gz"
             "dist/msf-linux-amd64.tar.gz.sha256"
             "dist/msf-linux-arm64.tar.gz"
             "dist/msf-linux-arm64.tar.gz.sha256"
-            "dist/unraid/msf-${version}-x86_64-1.txz"
-            "dist/unraid/msf-${version}-x86_64-1.txz.sha256"
-            "dist/unraid/msf.plg"
-            "dist/unraid/msf.plg.sha256"
-            "dist/msf_${version}_x86.fpk"
-            "dist/msf_${version}_x86.fpk.sha256"
-            "dist/msf_${version}_arm.fpk"
-            "dist/msf_${version}_arm.fpk.sha256"
-            "dist/macos/MSF-${version}-macos-universal-unsigned.dmg"
-            "dist/macos/MSF-${version}-macos-universal-unsigned.dmg.sha256"
-            "dist/macos/MSF-${version}-macos-universal-unsigned.zip"
-            "dist/macos/MSF-${version}-macos-universal-unsigned.zip.sha256"
           )
           for asset in "${assets[@]}"; do
             test -f "$asset" || { echo "Missing release asset: $asset" >&2; exit 1; }
           done
           sha256sum -c \
             dist/msf-linux-amd64.tar.gz.sha256 \
-            dist/msf-linux-arm64.tar.gz.sha256 \
-            "dist/unraid/msf-${version}-x86_64-1.txz.sha256" \
-            dist/unraid/msf.plg.sha256 \
-            "dist/msf_${version}_x86.fpk.sha256" \
-            "dist/msf_${version}_arm.fpk.sha256"
-          (
-            cd dist/macos
-            sha256sum -c \
-              "MSF-${version}-macos-universal-unsigned.dmg.sha256" \
-              "MSF-${version}-macos-universal-unsigned.zip.sha256"
-          )
+            dist/msf-linux-arm64.tar.gz.sha256
           gh release create "${{ needs.source.outputs.tag }}" \
             --verify-tag \
             --title "${{ needs.source.outputs.tag }}" \

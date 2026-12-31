@@ -65,3 +65,17 @@ func TestSelfUpdateReleaseAssetRequiresTrustedURLAndDigest(t *testing.T) {
 		t.Fatal("self-update asset without SHA-256 digest was accepted")
 	}
 }
+
+func TestEffectiveGitHubRepoDefaultsAndRespectsEnvOverride(t *testing.T) {
+	t.Setenv("MSF_GITHUB_REPO", "")
+	owner, repo := effectiveGitHubRepo()
+	if owner != "scoltzero" || repo != "msf" {
+		t.Fatalf("expected default scoltzero/msf in bare go test, got %s/%s", owner, repo)
+	}
+
+	t.Setenv("MSF_GITHUB_REPO", "hfharry/msf")
+	owner, repo = effectiveGitHubRepo()
+	if owner != "hfharry" || repo != "msf" {
+		t.Fatalf("expected MSF_GITHUB_REPO override hfharry/msf, got %s/%s", owner, repo)
+	}
+}

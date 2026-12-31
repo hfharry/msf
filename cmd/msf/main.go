@@ -33,13 +33,14 @@ import (
 )
 
 var (
-	version           = "0.1.0-dev"
-	buildCommit       = "unknown"
-	buildTag          = "unknown"
-	buildTagCommit    = "unknown"
-	buildSourceCommit = "unknown"
-	buildDirty        = "unknown"
-	buildTime         = ""
+	version               = "0.1.0-dev"
+	buildCommit           = "unknown"
+	buildTag              = "unknown"
+	buildTagCommit        = "unknown"
+	buildSourceCommit     = "unknown"
+	buildDirty            = "unknown"
+	buildTime             = ""
+	defaultGitHubRepoSlug = "scoltzero/msf"
 )
 
 var (
@@ -1843,6 +1844,9 @@ func runVisible(name string, args ...string) error {
 
 func defaultGitHubRepo() string {
 	if v := strings.TrimSpace(os.Getenv("MSF_GITHUB_REPO")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(defaultGitHubRepoSlug); v != "" {
 		return v
 	}
 	return "scoltzero/msf"
