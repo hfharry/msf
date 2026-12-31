@@ -1868,20 +1868,11 @@ func (a *App) uploadConfigZip(w http.ResponseWriter, r *http.Request, destRel st
 		return
 	}
 	tmp.Close()
-	dest, err := a.safePath(destRel)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "path_error", err.Error())
-		return
-	}
-	if err := restoreZipToDir(tmpPath, dest); err != nil {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
+	if err := a.restoreConfigArchive(r.Context(), tmpPath, destRel); err != nil {
 		writeError(w, http.StatusBadRequest, "restore_failed", err.Error())
 		return
-	}
-	if destRel == "configs/mihomo" {
-		if err := a.reconcileAppliedMihomoUserConfig(); err != nil {
-			writeError(w, http.StatusBadRequest, "restore_failed", err.Error())
-			return
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "restart_required": true, "data": map[string]any{"restart_required": true}})
 }

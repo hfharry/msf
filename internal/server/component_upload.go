@@ -434,6 +434,9 @@ func copyDir(src, dest string) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, info.Mode())
 		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("cannot copy non-regular file %s", rel)
+		}
 		return copyFile(path, target, info.Mode())
 	})
 }

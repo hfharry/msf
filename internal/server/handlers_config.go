@@ -50,6 +50,8 @@ func (a *App) handleConfigFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleConfigFilePut(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req struct {
 		Path     string `json:"path"`
 		FilePath string `json:"file_path"`
@@ -82,7 +84,13 @@ func (a *App) handleConfigFileCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleConfigFileDelete(w http.ResponseWriter, r *http.Request) {
-	rel := normalizeConfigRel(r.URL.Query().Get("path"))
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
+	rel := filepath.ToSlash(filepath.Clean(normalizeConfigRel(r.URL.Query().Get("path"))))
+	if rel == "." || !strings.Contains(rel, "/") {
+		writeError(w, http.StatusBadRequest, "path_error", "a path below the configuration root is required")
+		return
+	}
 	if rejectMihomoRuntimeConfigMutation(w, rel) {
 		return
 	}
@@ -94,10 +102,10 @@ func (a *App) handleConfigFileDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "path_error", err.Error())
 		return
 	}
-	historyID := int64(0)
-	if old, err := os.ReadFile(path); err == nil {
-		a.createConfigHistory(serviceFromPath(rel), rel, string(old), "auto backup before delete", currentUsername(r))
-		_ = a.DB.QueryRow(`select last_insert_rowid()`).Scan(&historyID)
+	historyID, err := a.backupConfigBeforeDelete(path, rel, currentUsername(r))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "history_failed", err.Error())
+		return
 	}
 	if err := os.RemoveAll(path); err != nil {
 		writeError(w, http.StatusBadRequest, "delete_failed", err.Error())
@@ -108,7 +116,54 @@ func (a *App) handleConfigFileDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+// Record all files in one transaction before a recursive delete. A missing
+// target is an idempotent retry, but any other read failure must stop deletion.
+func (a *App) backupConfigBeforeDelete(path, rel, username string) (int64, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	applied, _ := a.appliedMihomoUserConfigRel()
+	tx, err := a.DB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var historyID int64
+	err = filepath.WalkDir(path, func(file string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		suffix, err := filepath.Rel(path, file)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(filepath.Join(rel, suffix))
+		if !entry.Type().IsRegular() || isMihomoActiveConfigRel(name) || name == applied {
+			return fmt.Errorf("cannot delete protected or non-regular file %s", name)
+		}
+		old, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		id, err := insertConfigHistory(tx, serviceFromPath(name), name, string(old), "auto backup before delete", username)
+		if !info.IsDir() {
+			historyID = id
+		}
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return historyID, tx.Commit()
+}
+
 func (a *App) handleConfigDirectory(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req struct {
 		Path string `json:"path"`
 	}
@@ -130,6 +185,8 @@ func (a *App) handleConfigDirectory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleConfigCopy(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req struct {
 		Source     string `json:"source"`
 		Target     string `json:"target"`
@@ -168,8 +225,15 @@ func (a *App) handleConfigCopy(w http.ResponseWriter, r *http.Request) {
 	}
 	historyID := int64(0)
 	if old, err := os.ReadFile(dst); err == nil {
-		a.createConfigHistory(serviceFromPath(req.Target), req.Target, string(old), "auto backup before copy overwrite", currentUsername(r))
-		_ = a.DB.QueryRow(`select last_insert_rowid()`).Scan(&historyID)
+		id, historyErr := a.createConfigHistory(serviceFromPath(req.Target), req.Target, string(old), "auto backup before copy overwrite", currentUsername(r))
+		if historyErr != nil {
+			writeError(w, http.StatusInternalServerError, "history_failed", historyErr.Error())
+			return
+		}
+		historyID = id
+	} else if !os.IsNotExist(err) {
+		writeError(w, http.StatusBadRequest, "copy_failed", err.Error())
+		return
 	}
 	if a.isAppliedMihomoUserConfigRel(req.Target) {
 		b, err := os.ReadFile(src)
@@ -204,6 +268,8 @@ func (a *App) handleConfigCopy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleConfigRename(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req struct {
 		Source  string `json:"source"`
 		Target  string `json:"target"`
@@ -298,6 +364,8 @@ func (a *App) handleConfigDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleConfigUpload(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	rel := normalizeConfigRel(r.URL.Query().Get("path"))
 	if strings.Contains(r.Header.Get("Content-Type"), "multipart/form-data") {
 		if err := r.ParseMultipartForm(64 << 20); err != nil {
@@ -485,6 +553,8 @@ func (a *App) handleHistoryGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleHistoryRollback(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	id := r.PathValue("id")
 	var path, content string
 	err := a.DB.QueryRow(`select file_path,content from config_histories where id=?`, id).Scan(&path, &content)
@@ -534,6 +604,8 @@ func (a *App) handleHistoryCompare(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleConfigBackup(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	root := filepath.Join(a.DataDir, "configs")
 	b, err := zipDir(root)
 	if err != nil {
@@ -592,6 +664,8 @@ func (a *App) handleConfigBackupDownload(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *App) handleConfigRestore(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req struct {
 		Name string `json:"name"`
 		Path string `json:"path"`
@@ -610,11 +684,7 @@ func (a *App) handleConfigRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "path_error", err.Error())
 		return
 	}
-	if err := restoreZipToDir(src, filepath.Join(a.DataDir, "configs")); err != nil {
-		writeError(w, http.StatusBadRequest, "restore_failed", err.Error())
-		return
-	}
-	if err := a.reconcileAppliedMihomoUserConfig(); err != nil {
+	if err := a.restoreConfigArchive(r.Context(), src, "configs"); err != nil {
 		writeError(w, http.StatusBadRequest, "restore_failed", err.Error())
 		return
 	}
@@ -664,54 +734,6 @@ func zipDir(root string) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
-}
-
-func restoreZipToDir(src, dest string) error {
-	zr, err := zip.OpenReader(src)
-	if err != nil {
-		return err
-	}
-	defer zr.Close()
-	cleanDest, err := filepath.Abs(dest)
-	if err != nil {
-		return err
-	}
-	for _, file := range zr.File {
-		name := filepath.Clean(filepath.ToSlash(file.Name))
-		if name == "." || strings.HasPrefix(name, "../") || filepath.IsAbs(name) {
-			continue
-		}
-		target := filepath.Join(cleanDest, filepath.FromSlash(name))
-		absTarget, err := filepath.Abs(target)
-		if err != nil || (!strings.HasPrefix(absTarget, cleanDest+string(os.PathSeparator)) && absTarget != cleanDest) {
-			continue
-		}
-		if file.FileInfo().IsDir() {
-			if err := os.MkdirAll(absTarget, file.FileInfo().Mode()); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(absTarget), 0755); err != nil {
-			return err
-		}
-		rc, err := file.Open()
-		if err != nil {
-			return err
-		}
-		out, err := os.OpenFile(absTarget, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, file.FileInfo().Mode())
-		if err != nil {
-			rc.Close()
-			return err
-		}
-		_, copyErr := io.Copy(out, rc)
-		rc.Close()
-		out.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-	}
-	return nil
 }
 
 func (a *App) historyContentForCompare(id, path string) (string, string) {

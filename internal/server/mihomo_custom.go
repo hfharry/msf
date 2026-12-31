@@ -47,6 +47,8 @@ func (a *App) handleMihomoCustomTemplate(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *App) handleMihomoConfigImport(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	if err := r.ParseMultipartForm(maxMihomoConfigUploadFileSize); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
@@ -109,6 +111,8 @@ func (a *App) handleMihomoConfigImport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleMihomoConfigRestoreDefault(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	cfg, ok := a.latestSetupConfig()
 	if !ok {
 		cfg = SetupConfig{
@@ -160,6 +164,8 @@ func (a *App) handleMihomoUserConfigs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleMihomoUserConfigSave(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req struct {
 		Name      string `json:"name"`
 		Content   string `json:"content"`
@@ -197,6 +203,8 @@ func (a *App) handleMihomoUserConfigSave(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *App) handleMihomoUserConfigApply(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req struct {
 		Name    string `json:"name"`
 		Path    string `json:"path"`
@@ -224,6 +232,8 @@ func (a *App) handleMihomoUserConfigApply(w http.ResponseWriter, r *http.Request
 }
 
 func (a *App) handleMihomoUserConfigDelete(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	rel, err := a.mihomoUserConfigRel(r.PathValue("name"), "")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -232,6 +242,15 @@ func (a *App) handleMihomoUserConfigDelete(w http.ResponseWriter, r *http.Reques
 	path, err := a.safePath(rel)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "path_error", err.Error())
+		return
+	}
+	if old, err := os.ReadFile(path); err == nil {
+		if _, err := a.createConfigHistory("mihomo", rel, string(old), "auto backup before delete", currentUsername(r)); err != nil {
+			writeError(w, http.StatusInternalServerError, "history_failed", err.Error())
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		writeError(w, http.StatusBadRequest, "read_failed", err.Error())
 		return
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -323,7 +342,11 @@ func (a *App) saveMihomoUserConfig(name, content string, overwrite bool, usernam
 		return nil, validation, fmt.Errorf("user config %s already exists", filepath.Base(path))
 	}
 	if old, err := a.readTextFile(rel); err == nil {
-		a.createConfigHistory("mihomo", rel, old, "backup before user Mihomo config save", username)
+		if _, err := a.createConfigHistory("mihomo", rel, old, "backup before user Mihomo config save", username); err != nil {
+			return nil, validation, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, validation, err
 	}
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		return nil, validation, err
@@ -521,13 +544,17 @@ func (a *App) reconcileAppliedMihomoUserConfig() error {
 	if err := a.syncMihomoActiveConfigFromAppliedUserConfig(rel, content, "system"); err != nil {
 		return err
 	}
+	a.clearMihomoConfigIssues()
+	return nil
+}
+
+func (a *App) clearMihomoConfigIssues() {
 	// A successful reconcile means whatever blocked earlier startups (core
 	// mismatch, missing Smart resources, ...) is resolved; drop stale issues.
 	a.clearStartupIssue("mihomo_core_type_mismatch")
 	a.clearStartupIssue("mihomo_smart_resources_missing")
 	a.clearStartupIssue("mihomo_config_test_failed")
 	a.clearStartupIssue("mihomo_config_invalid")
-	return nil
 }
 
 func (a *App) nextMihomoUserConfigName() string {

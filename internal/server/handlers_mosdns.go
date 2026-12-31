@@ -1157,6 +1157,8 @@ func (a *App) handleMosDNSConfigUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "path_error", err.Error())
 		return
 	}
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	if err := restoreZipToDir(tmpPath, dest); err != nil {
 		writeError(w, http.StatusBadRequest, "restore_failed", err.Error())
 		return
