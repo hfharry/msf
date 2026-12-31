@@ -147,3 +147,36 @@ func TestLinuxPendingStartIsNotRunning(t *testing.T) {
 		t.Fatalf("pending launch reported %+v", st)
 	}
 }
+
+func TestTunStartupDoesNotAcceptTransientLink(t *testing.T) {
+	checks := 0
+	// The first link observation can precede Mihomo's forwarding loop.
+	// A disappearing link and early child exit must defeat that observation.
+	done := make(chan struct{})
+	probe := configuredStartupProbeForTunTest(t)
+	probe.ready = func(int) bool {
+		checks++
+		if checks == 2 {
+			close(done)
+			return false
+		}
+		return true
+	}
+	ready, err := waitForStartup(done, 1, probe)
+	if ready || err != nil || checks < 2 {
+		t.Fatalf("transient link accepted: ready=%t err=%v checks=%d", ready, err, checks)
+	}
+}
+
+func configuredStartupProbeForTunTest(t *testing.T) *startupProbe {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(p, []byte("tun:\n  enable: true\n  device: mihomo\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	probe := configuredStartupProbe("mihomo", p)
+	if probe == nil {
+		t.Fatal("missing TUN check")
+	}
+	return probe
+}
