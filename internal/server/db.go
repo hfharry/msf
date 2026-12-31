@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -24,9 +25,38 @@ type User struct {
 	AuthVersion int64      `json:"-"`
 }
 
+type sqlExecQuerier interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+type connExecQuerier struct {
+	ctx  context.Context
+	conn *sql.Conn
+}
+
+func (c connExecQuerier) Exec(query string, args ...any) (sql.Result, error) {
+	return c.conn.ExecContext(c.ctx, query, args...)
+}
+
+func (c connExecQuerier) Query(query string, args ...any) (*sql.Rows, error) {
+	return c.conn.QueryContext(c.ctx, query, args...)
+}
+
 func (a *App) migrate() error {
+	ctx := context.Background()
+	conn, err := a.DB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("pragma busy_timeout = %d", sqliteBusyTimeoutMS)); err != nil {
+		return fmt.Errorf("migrate busy_timeout: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `pragma journal_mode = wal`); err != nil {
+		return fmt.Errorf("migrate journal_mode: %w", err)
+	}
 	stmts := []string{
-		`pragma journal_mode = wal`,
 		`create table if not exists settings (key text primary key, value text not null, updated_at datetime)`,
 		`create table if not exists users (
 			id integer primary key autoincrement,
@@ -300,58 +330,74 @@ func (a *App) migrate() error {
 			created_at datetime
 		)`,
 	}
+	// Use BEGIN IMMEDIATE so SQLite honors busy_timeout up front instead of
+	// failing immediately with SQLITE_BUSY when upgrading a deferred read tx.
+	if _, err := conn.ExecContext(ctx, `begin immediate`); err != nil {
+		return fmt.Errorf("begin migration transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, `rollback`)
+		}
+	}()
+	tx := connExecQuerier{ctx: ctx, conn: conn}
 	for _, stmt := range stmts {
-		if _, err := a.DB.Exec(stmt); err != nil {
+		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate %q: %w", stmt, err)
 		}
 	}
-	if err := a.ensureUserAuthVersionColumn(); err != nil {
+	if err := ensureUserAuthVersionColumnWith(tx); err != nil {
 		return err
 	}
-	if err := a.ensureRefreshTokenAuthVersionColumn(); err != nil {
+	if err := ensureRefreshTokenAuthVersionColumnWith(tx); err != nil {
 		return err
 	}
-	if err := a.ensureAPITokenScopeColumn(); err != nil {
+	if err := ensureAPITokenScopeColumnWith(tx); err != nil {
 		return err
 	}
-	if err := a.ensureUpdateInfoStateColumns(); err != nil {
+	if err := ensureUpdateInfoStateColumnsWith(tx); err != nil {
 		return err
 	}
-	if err := a.ensureComponentUpdateInfoComplianceColumns(); err != nil {
+	if err := ensureComponentUpdateInfoComplianceColumnsWith(tx); err != nil {
 		return err
 	}
-	if err := a.ensureSystemSetupsTimezoneColumn(); err != nil {
+	if err := ensureSystemSetupsTimezoneColumnWith(tx); err != nil {
 		return err
 	}
-	if err := a.ensureSystemSetupsMihomoCoreTypeColumn(); err != nil {
+	if err := ensureSystemSetupsMihomoCoreTypeColumnWith(tx); err != nil {
 		return err
 	}
-	if err := a.ensureAssistantRuntimeColumns(); err != nil {
+	if err := ensureAssistantRuntimeColumnsWith(tx); err != nil {
 		return err
 	}
-	if err := a.normalizePersistedRows(); err != nil {
+	if err := normalizePersistedRowsWith(tx); err != nil {
 		return err
 	}
-	if err := a.repairAssistantSessionTitles(); err != nil {
+	if err := repairAssistantSessionTitlesWith(tx); err != nil {
 		return err
 	}
+	if _, err := conn.ExecContext(ctx, `commit`); err != nil {
+		return fmt.Errorf("commit migration transaction: %w", err)
+	}
+	committed = true
 	return nil
 }
 
-func (a *App) ensureUserAuthVersionColumn() error {
-	return a.ensureTableColumns("users", map[string]string{
+func ensureUserAuthVersionColumnWith(q sqlExecQuerier) error {
+	return ensureTableColumnsWith(q, "users", map[string]string{
 		"auth_version": "integer not null default 0",
 	})
 }
 
-func (a *App) ensureRefreshTokenAuthVersionColumn() error {
-	return a.ensureTableColumns("refresh_tokens", map[string]string{
+func ensureRefreshTokenAuthVersionColumnWith(q sqlExecQuerier) error {
+	return ensureTableColumnsWith(q, "refresh_tokens", map[string]string{
 		"auth_version": "integer not null default 0",
 	})
 }
 
-func (a *App) ensureAssistantRuntimeColumns() error {
-	if err := a.ensureTableColumns("assistant_sessions", map[string]string{
+func ensureAssistantRuntimeColumnsWith(q sqlExecQuerier) error {
+	if err := ensureTableColumnsWith(q, "assistant_sessions", map[string]string{
 		"runtime":         "text default 'eino'",
 		"runtime_version": "text default 'v0.9.15'",
 		"execution_mode":  "text default 'confirm_writes'",
@@ -360,7 +406,7 @@ func (a *App) ensureAssistantRuntimeColumns() error {
 	}); err != nil {
 		return err
 	}
-	return a.ensureTableColumns("assistant_pending_actions", map[string]string{
+	return ensureTableColumnsWith(q, "assistant_pending_actions", map[string]string{
 		"checkpoint_id":  "text",
 		"interrupt_id":   "text",
 		"tool_call_id":   "text",
@@ -372,7 +418,11 @@ func (a *App) ensureAssistantRuntimeColumns() error {
 }
 
 func (a *App) repairAssistantSessionTitles() error {
-	rows, err := a.DB.Query(`select id,cast(coalesce(title,'') as blob) from assistant_sessions`)
+	return repairAssistantSessionTitlesWith(a.DB)
+}
+
+func repairAssistantSessionTitlesWith(q sqlExecQuerier) error {
+	rows, err := q.Query(`select id,cast(coalesce(title,'') as blob) from assistant_sessions`)
 	if err != nil {
 		return err
 	}
@@ -392,11 +442,15 @@ func (a *App) repairAssistantSessionTitles() error {
 			repairs = append(repairs, repair{id: id, title: strings.ToValidUTF8(string(raw), "�")})
 		}
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
 	for _, item := range repairs {
-		if _, err := a.DB.Exec(`update assistant_sessions set title=? where id=?`, item.title, item.id); err != nil {
+		if _, err := q.Exec(`update assistant_sessions set title=? where id=?`, item.title, item.id); err != nil {
 			return err
 		}
 	}
@@ -404,36 +458,40 @@ func (a *App) repairAssistantSessionTitles() error {
 }
 
 func (a *App) normalizePersistedRows() error {
+	return normalizePersistedRowsWith(a.DB)
+}
+
+func normalizePersistedRowsWith(q sqlExecQuerier) error {
 	// Preserve a validated Smart core selection while normalizing
 	// invalid/empty/legacy (e.g. alpha) values back to stable Meta.
-	if _, err := a.DB.Exec(`update system_setups set mihomo_core_type='meta', updated_at=? where lower(trim(coalesce(mihomo_core_type,''))) not in ('meta','smart')`, time.Now()); err != nil {
+	if _, err := q.Exec(`update system_setups set mihomo_core_type='meta', updated_at=? where lower(trim(coalesce(mihomo_core_type,''))) not in ('meta','smart')`, time.Now()); err != nil {
 		return err
 	}
-	if _, err := a.DB.Exec(`update assistant_sessions set runtime='eino',runtime_version='v0.9.15',execution_mode=case when execution_mode in ('read_only','confirm_writes','full_auto') then execution_mode else 'confirm_writes' end,status=case when status in ('idle','running','awaiting_approval','stopped','error') then status else 'idle' end,active_run_id=null where runtime is null or runtime!='eino' or runtime_version is null or runtime_version!='v0.9.15' or execution_mode not in ('read_only','confirm_writes','full_auto') or status not in ('idle','running','awaiting_approval','stopped','error')`); err != nil {
+	if _, err := q.Exec(`update assistant_sessions set runtime='eino',runtime_version='v0.9.15',execution_mode=case when execution_mode in ('read_only','confirm_writes','full_auto') then execution_mode else 'confirm_writes' end,status=case when status in ('idle','running','awaiting_approval','stopped','error') then status else 'idle' end,active_run_id=null where runtime is null or runtime!='eino' or runtime_version is null or runtime_version!='v0.9.15' or execution_mode not in ('read_only','confirm_writes','full_auto') or status not in ('idle','running','awaiting_approval','stopped','error')`); err != nil {
 		return err
 	}
-	if _, err := a.DB.Exec(`update assistant_pending_actions set status='cancelled',decision='legacy_runtime',decided_at=?,call_json='[cleared]',call_hash='' where status='pending' and (checkpoint_id is null or checkpoint_id='' or interrupt_id is null or interrupt_id='')`, time.Now()); err != nil {
+	if _, err := q.Exec(`update assistant_pending_actions set status='cancelled',decision='legacy_runtime',decided_at=?,call_json='[cleared]',call_hash='' where status='pending' and (checkpoint_id is null or checkpoint_id='' or interrupt_id is null or interrupt_id='')`, time.Now()); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (a *App) ensureAPITokenScopeColumn() error {
-	return a.ensureTableColumns("api_tokens", map[string]string{
+func ensureAPITokenScopeColumnWith(q sqlExecQuerier) error {
+	return ensureTableColumnsWith(q, "api_tokens", map[string]string{
 		"scope": "text not null default 'admin'",
 	})
 }
 
-func (a *App) ensureUpdateInfoStateColumns() error {
-	return a.ensureTableColumns("update_info", map[string]string{
+func ensureUpdateInfoStateColumnsWith(q sqlExecQuerier) error {
+	return ensureTableColumnsWith(q, "update_info", map[string]string{
 		"phase":     "text default 'idle'",
 		"message":   "text",
 		"event_log": "text",
 	})
 }
 
-func (a *App) ensureComponentUpdateInfoComplianceColumns() error {
-	return a.ensureTableColumns("component_update_info", map[string]string{
+func ensureComponentUpdateInfoComplianceColumnsWith(q sqlExecQuerier) error {
+	return ensureTableColumnsWith(q, "component_update_info", map[string]string{
 		"download_digest":               "text",
 		"verified_digest":               "text",
 		"verified":                      "numeric default false",
@@ -444,24 +502,23 @@ func (a *App) ensureComponentUpdateInfoComplianceColumns() error {
 	})
 }
 
-func (a *App) ensureSystemSetupsTimezoneColumn() error {
-	return a.ensureTableColumns("system_setups", map[string]string{
+func ensureSystemSetupsTimezoneColumnWith(q sqlExecQuerier) error {
+	return ensureTableColumnsWith(q, "system_setups", map[string]string{
 		"timezone": "text default 'Asia/Shanghai'",
 	})
 }
 
-func (a *App) ensureSystemSetupsMihomoCoreTypeColumn() error {
-	return a.ensureTableColumns("system_setups", map[string]string{
+func ensureSystemSetupsMihomoCoreTypeColumnWith(q sqlExecQuerier) error {
+	return ensureTableColumnsWith(q, "system_setups", map[string]string{
 		"mihomo_core_type": "text default 'meta'",
 	})
 }
 
-func (a *App) ensureTableColumns(table string, columns map[string]string) error {
-	rows, err := a.DB.Query(fmt.Sprintf("pragma table_info(%s)", table))
+func ensureTableColumnsWith(q sqlExecQuerier, table string, columns map[string]string) error {
+	rows, err := q.Query(fmt.Sprintf("pragma table_info(%s)", table))
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
 	existing := map[string]bool{}
 	for rows.Next() {
 		var cid int
@@ -469,15 +526,24 @@ func (a *App) ensureTableColumns(table string, columns map[string]string) error 
 		var notNull, pk int
 		var defaultValue any
 		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
+			_ = rows.Close()
 			return err
 		}
 		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	// Close the PRAGMA cursor explicitly before running ALTER TABLE inside the same tx.
+	if err := rows.Close(); err != nil {
+		return err
 	}
 	for name, definition := range columns {
 		if existing[name] {
 			continue
 		}
-		if _, err := a.DB.Exec(fmt.Sprintf("alter table %s add column %s %s", table, name, definition)); err != nil {
+		if _, err := q.Exec(fmt.Sprintf("alter table %s add column %s %s", table, name, definition)); err != nil {
 			return err
 		}
 	}

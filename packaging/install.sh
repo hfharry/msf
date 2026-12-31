@@ -77,22 +77,80 @@ fi
 
 BIN_DIR="$PREFIX/bin"
 BIN_DEST="$BIN_DIR/$APP_NAME"
-SERVICE_PATH="/etc/systemd/system/$SERVICE_NAME.service"
+SYSTEMD_UNIT_DIR="${MSF_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+SYSTEMD_RUN_DIR="${MSF_SYSTEMD_RUN_DIR:-/run/systemd/system}"
+SERVICE_PATH="$SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"
 
 mkdir -p "$BIN_DIR" "$DATA_DIR"
 BIN_TMP="$BIN_DIR/.${APP_NAME}.new.$$"
+BIN_BAK="$BIN_DIR/.${APP_NAME}.prev.$$"
+UNIT_TMP="$SYSTEMD_UNIT_DIR/.${SERVICE_NAME}.service.new.$$"
+UNIT_BAK="$SYSTEMD_UNIT_DIR/.${SERVICE_NAME}.service.prev.$$"
+USE_SYSTEMD="0"
+HAD_BIN="0"
+HAD_UNIT="0"
+WAS_ENABLED="0"
+WAS_ACTIVE="0"
+ROLLBACK_NEEDED="0"
+
 cleanup_install_tmp() {
-  rm -f "$BIN_TMP"
+  rc="$?"
+  rm -f "$BIN_TMP" "$UNIT_TMP"
+  if [ "$ROLLBACK_NEEDED" = "1" ]; then
+    rb_err="0"
+    if [ "$HAD_BIN" = "1" ]; then
+      if [ -f "$BIN_BAK" ] || [ -L "$BIN_BAK" ]; then
+        mv -f "$BIN_BAK" "$BIN_DEST" || rb_err="1"
+      else
+        rb_err="1"
+      fi
+    else
+      rm -f "$BIN_DEST" || rb_err="1"
+    fi
+    if [ "$USE_SYSTEMD" = "1" ]; then
+      if [ "$HAD_UNIT" = "1" ]; then
+        if [ -f "$UNIT_BAK" ] || [ -L "$UNIT_BAK" ]; then
+          mv -f "$UNIT_BAK" "$SERVICE_PATH" || rb_err="1"
+        else
+          rb_err="1"
+        fi
+      else
+        rm -f "$SERVICE_PATH" || rb_err="1"
+      fi
+      systemctl daemon-reload >/dev/null 2>&1 || rb_err="1"
+      if [ "$WAS_ENABLED" = "1" ]; then
+        systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || rb_err="1"
+      else
+        systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+      fi
+      if [ "$WAS_ACTIVE" = "1" ]; then
+        systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || rb_err="1"
+      else
+        systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+      fi
+    fi
+    if [ "$rb_err" = "1" ]; then
+      echo "install rollback encountered errors; check backups: $BIN_BAK $UNIT_BAK" >&2
+    fi
+  else
+    rm -f "$BIN_BAK" "$UNIT_BAK"
+  fi
+  exit "$rc"
 }
-trap cleanup_install_tmp EXIT HUP INT TERM
+trap cleanup_install_tmp EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 install -m 0755 "$BIN_SRC" "$BIN_TMP"
 "$BIN_TMP" version >/dev/null
 # Keep the installed executable available if the candidate cannot migrate.
 "$BIN_TMP" migrate --config "$DATA_DIR"
-mv -f "$BIN_TMP" "$BIN_DEST"
 
-if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-  cat > "$SERVICE_PATH" <<EOF
+if command -v systemctl >/dev/null 2>&1 && [ -d "$SYSTEMD_RUN_DIR" ]; then
+  USE_SYSTEMD="1"
+  # Stage the unit file before replacing the binary so unwritable unit dirs fail fast.
+  cat > "$UNIT_TMP" <<EOF
 [Unit]
 Description=msf service
 After=network-online.target
@@ -115,17 +173,43 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-  chmod 0644 "$SERVICE_PATH"
+  chmod 0644 "$UNIT_TMP"
+  if systemctl is-enabled "$SERVICE_NAME" >/dev/null 2>&1; then
+    WAS_ENABLED="1"
+  fi
+  if systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+    WAS_ACTIVE="1"
+  fi
+  if [ -e "$SERVICE_PATH" ] || [ -L "$SERVICE_PATH" ]; then
+    cp -p "$SERVICE_PATH" "$UNIT_BAK"
+    HAD_UNIT="1"
+  fi
+fi
+
+if [ -e "$BIN_DEST" ] || [ -L "$BIN_DEST" ]; then
+  cp -p "$BIN_DEST" "$BIN_BAK"
+  HAD_BIN="1"
+fi
+
+ROLLBACK_NEEDED="1"
+mv -f "$BIN_TMP" "$BIN_DEST"
+
+if [ "$USE_SYSTEMD" = "1" ]; then
+  mv -f "$UNIT_TMP" "$SERVICE_PATH"
   systemctl daemon-reload
   systemctl enable "$SERVICE_NAME" >/dev/null
   if [ "$START_SERVICE" = "1" ]; then
     systemctl restart "$SERVICE_NAME"
   fi
+  ROLLBACK_NEEDED="0"
+  rm -f "$BIN_BAK" "$UNIT_BAK"
   echo "installed $APP_NAME to $BIN_DEST"
   echo "data directory: $DATA_DIR"
   echo "service: $SERVICE_NAME"
   echo "web UI: http://$(hostname -I 2>/dev/null | awk '{print $1}'):$PORT"
 else
+  ROLLBACK_NEEDED="0"
+  rm -f "$BIN_BAK" "$UNIT_BAK"
   echo "installed $APP_NAME to $BIN_DEST"
   echo "systemd was not detected; start manually:"
   echo "  $BIN_DEST serve --config $DATA_DIR --host $HOST --port $PORT"

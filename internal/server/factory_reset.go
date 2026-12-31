@@ -131,7 +131,7 @@ func factoryResetDatabaseCommitted(dataDir, resetID string) (bool, error) {
 	if !fileExists(path) {
 		return false, nil
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := openSQLiteDB(path)
 	if err != nil {
 		return false, err
 	}

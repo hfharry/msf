@@ -119,11 +119,10 @@ func New(opts Options) (*App, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := openSQLiteDB(dbPath)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
 
 	app := &App{
 		DataDir:               opts.DataDir,

@@ -140,12 +140,7 @@ func run(args []string) error {
 		}
 		return serve(*configDir, *host, *port)
 	case "init", "migrate":
-		app, err := server.New(serverOptions(*configDir))
-		if err != nil {
-			return err
-		}
-		defer app.Close()
-		return app.EnsureBaseLayout()
+		return server.MigrateDataDir(serverOptions(*configDir))
 	case "reset-password":
 		dataDir := *configDir
 		if !configExplicit {
