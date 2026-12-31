@@ -16,8 +16,9 @@ import (
 // A process surviving the observation window does not imply that its
 // configured ingress is available. Never send traffic to a transparent proxy.
 type startupProbe struct {
-	target string
-	ready  func(int) bool
+	target    string
+	stableFor time.Duration
+	ready     func(int) bool
 }
 
 func configuredStartupProbe(name, config string) *startupProbe {
@@ -61,7 +62,7 @@ func configuredStartupProbe(name, config string) *startupProbe {
 		switch {
 		case tcp && udp:
 			t, u := socketStartupProbe("tcp", primary), socketStartupProbe("udp", primary)
-			return &startupProbe{t.target + " and " + u.target, func(pid int) bool { return t.ready(pid) && u.ready(pid) }}
+			return &startupProbe{target: t.target + " and " + u.target, ready: func(pid int) bool { return t.ready(pid) && u.ready(pid) }}
 		case udp:
 			return socketStartupProbe("udp", primary)
 		case tcp:
@@ -71,7 +72,14 @@ func configuredStartupProbe(name, config string) *startupProbe {
 	}
 	if tun, ok := cfg["tun"].(map[string]any); ok && boolMapValue(tun, "enable", false) {
 		device, _ := tun["device"].(string)
-		return &startupProbe{"TUN " + device, func(pid int) bool { return ownsActiveTun(pid, device) }}
+		// The kernel can report UP about a second before Mihomo starts
+		// forwarding on a fresh adapter. Require a continuous series of
+		// successful ownership checks, including after a delayed exec.
+		return &startupProbe{
+			target:    "TUN " + device,
+			stableFor: 1200 * time.Millisecond,
+			ready:     func(pid int) bool { return ownsActiveTun(pid, device) },
+		}
 	}
 	// Prefer a transparent ingress over optional local proxy endpoints.
 	for _, key := range []string{"redir-port", "tproxy-port", "mixed-port", "port", "socks-port"} {
@@ -83,7 +91,7 @@ func configuredStartupProbe(name, config string) *startupProbe {
 }
 
 func socketStartupProbe(proto string, port int) *startupProbe {
-	return &startupProbe{fmt.Sprintf("%s/%d", proto, port), func(pid int) bool {
+	return &startupProbe{target: fmt.Sprintf("%s/%d", proto, port), ready: func(pid int) bool {
 		dir := filepath.Join(processProcRoot, strconv.Itoa(pid))
 		fds, err := os.ReadDir(filepath.Join(dir, "fd"))
 		if err != nil {
@@ -166,7 +174,18 @@ func waitForStartup(done <-chan struct{}, pid int, probe *startupProbe) (bool, e
 		defer deadline.Stop()
 		poll := time.NewTicker(100 * time.Millisecond)
 		defer poll.Stop()
-		for !probe.ready(pid) {
+		var since time.Time
+		for {
+			if !probe.ready(pid) {
+				since = time.Time{}
+			} else {
+				if since.IsZero() {
+					since = time.Now()
+				}
+				if time.Since(since) >= probe.stableFor {
+					break
+				}
+			}
 			select {
 			case <-done:
 				return false, nil
