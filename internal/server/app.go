@@ -101,6 +101,12 @@ type App struct {
 	controlListener         net.Listener
 	controlSockPath         string
 	controlTempDir          string
+	apiTokenLastUsed        sync.Map
+	mihomoVersionMu         sync.Mutex
+	mihomoVersionPath       string
+	mihomoVersionModTime    int64
+	mihomoVersionSize       int64
+	mihomoVersionValue      string
 }
 
 type assistantCancelEntry struct {

@@ -113,7 +113,17 @@ func (a *App) authenticateAPIToken(token string) (*AuthIdentity, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, _ = a.DB.Exec(`update api_tokens set last_used_at=? where token_hash=?`, time.Now(), hash)
+	now := time.Now()
+	shouldUpdateLastUsed := true
+	if prev, ok := a.apiTokenLastUsed.Load(tokenID); ok {
+		if prevTime, ok := prev.(time.Time); ok && now.Sub(prevTime) < time.Minute {
+			shouldUpdateLastUsed = false
+		}
+	}
+	if shouldUpdateLastUsed {
+		a.apiTokenLastUsed.Store(tokenID, now)
+		_, _ = a.DB.Exec(`update api_tokens set last_used_at=? where token_hash=?`, now, hash)
+	}
 	u, err := a.userByID(userID)
 	if err != nil {
 		return nil, err

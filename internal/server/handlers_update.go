@@ -759,10 +759,6 @@ func (a *App) handleComponentUpdateRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_component", "unknown component")
 		return
 	}
-	if component == "mihomo" {
-		a.configApplyMu.Lock()
-		defer a.configApplyMu.Unlock()
-	}
 	now := time.Now()
 	state := a.componentUpdateState(component)
 	latestVersion := componentStateString(state, "latest_version")
@@ -790,6 +786,10 @@ func (a *App) handleComponentUpdateRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if downloadURL == "" {
 		downloadURL = a.componentDownloadURL(component)
+	}
+	if component == "mihomo" {
+		a.configApplyMu.Lock()
+		defer a.configApplyMu.Unlock()
 	}
 	wasRunning := component != "zashboard" && component != "ui" && a.Services.Status(component).Running
 	targetBin := a.componentTarget(component)

@@ -19,6 +19,7 @@ const (
 	retentionAuditKeep          = 20000
 	retentionAuditDays          = 90
 	retentionUpdatesKeep        = 2
+	retentionRefreshTokenDays   = 7
 	retentionInterval           = 24 * time.Hour
 )
 
@@ -28,7 +29,15 @@ const (
 func (a *App) applyRetentionPolicies() {
 	a.pruneConfigHistories()
 	a.pruneAuditLogs()
+	a.pruneRefreshTokens()
 	a.pruneUpdateArtifacts()
+}
+
+func (a *App) pruneRefreshTokens() {
+	cutoff := time.Now().AddDate(0, 0, -retentionRefreshTokenDays)
+	if _, err := a.DB.Exec(`delete from refresh_tokens where (revoked=true and created_at < ?) or (expires_at is not null and expires_at < ?)`, cutoff, cutoff); err != nil {
+		log.Printf("prune refresh_tokens: %v", err)
+	}
 }
 
 func (a *App) pruneConfigHistories() {

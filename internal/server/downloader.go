@@ -536,6 +536,8 @@ func (a *App) downloadResolvedRouteContext(ctx context.Context, route githubRout
 	var written int64
 	total := resp.ContentLength
 	buf := make([]byte, 128*1024)
+	lastEmit := time.Now()
+	lastProgress := 8
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
@@ -548,9 +550,18 @@ func (a *App) downloadResolvedRouteContext(ctx context.Context, route githubRout
 				if progress > 55 {
 					progress = 55
 				}
-				emit(DownloadEvent{Status: "running", Progress: progress, Message: fmt.Sprintf("downloaded %d/%d bytes", written, total)})
+				now := time.Now()
+				if (progress != lastProgress && now.Sub(lastEmit) >= 250*time.Millisecond) || written >= total {
+					lastEmit = now
+					lastProgress = progress
+					emit(DownloadEvent{Status: "running", Progress: progress, Message: fmt.Sprintf("downloaded %d/%d bytes", written, total)})
+				}
 			} else if emit != nil {
-				emit(DownloadEvent{Status: "running", Progress: 15, Message: fmt.Sprintf("downloaded %d bytes", written)})
+				now := time.Now()
+				if now.Sub(lastEmit) >= 250*time.Millisecond {
+					lastEmit = now
+					emit(DownloadEvent{Status: "running", Progress: 15, Message: fmt.Sprintf("downloaded %d bytes", written)})
+				}
 			}
 		}
 		if readErr == io.EOF {

@@ -731,17 +731,39 @@ func (a *App) proxyMihomoRequestOrJSON(w http.ResponseWriter, r *http.Request, m
 
 func (a *App) mihomoVersion() string {
 	st := a.Services.Status("mihomo")
-	if !st.Installed {
+	if !st.Installed || strings.TrimSpace(st.BinaryPath) == "" {
 		return "not-installed"
 	}
-	out, err := exec.Command(st.BinaryPath, "-v").CombinedOutput()
+	info, statErr := os.Stat(st.BinaryPath)
+	if statErr == nil {
+		modNano := info.ModTime().UnixNano()
+		size := info.Size()
+		a.mihomoVersionMu.Lock()
+		if a.mihomoVersionPath == st.BinaryPath && a.mihomoVersionModTime == modNano && a.mihomoVersionSize == size && a.mihomoVersionValue != "" {
+			cached := a.mihomoVersionValue
+			a.mihomoVersionMu.Unlock()
+			return cached
+		}
+		a.mihomoVersionMu.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, st.BinaryPath, "-v").CombinedOutput()
+	version := "installed"
 	if err == nil {
-		v := strings.TrimSpace(string(out))
-		if v != "" {
-			return v
+		if v := strings.TrimSpace(string(out)); v != "" {
+			version = v
 		}
 	}
-	return "installed"
+	if statErr == nil {
+		a.mihomoVersionMu.Lock()
+		a.mihomoVersionPath = st.BinaryPath
+		a.mihomoVersionModTime = info.ModTime().UnixNano()
+		a.mihomoVersionSize = info.Size()
+		a.mihomoVersionValue = version
+		a.mihomoVersionMu.Unlock()
+	}
+	return version
 }
 
 func readYAMLFile(path string, dst any) error {

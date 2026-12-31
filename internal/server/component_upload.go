@@ -25,10 +25,6 @@ func (a *App) handleComponentUpdateUpload(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "bad_component", "unknown component")
 		return
 	}
-	if component == "mihomo" {
-		a.configApplyMu.Lock()
-		defer a.configApplyMu.Unlock()
-	}
 	if err := r.ParseMultipartForm(maxComponentUploadSize); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
@@ -63,6 +59,10 @@ func (a *App) handleComponentUpdateUpload(w http.ResponseWriter, r *http.Request
 	if err := tmp.Close(); err != nil {
 		writeError(w, http.StatusInternalServerError, "write_failed", err.Error())
 		return
+	}
+	if component == "mihomo" {
+		a.configApplyMu.Lock()
+		defer a.configApplyMu.Unlock()
 	}
 
 	now := time.Now()

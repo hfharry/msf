@@ -94,6 +94,8 @@ func (a *App) migrate() error {
 			created_at datetime,
 			revoked numeric default false
 		)`,
+		`create index if not exists idx_api_tokens_hash on api_tokens(token_hash)`,
+		`create index if not exists idx_refresh_tokens_hash on refresh_tokens(token_hash)`,
 		`create table if not exists audit_logs (
 			id integer primary key autoincrement,
 			user_id integer,
