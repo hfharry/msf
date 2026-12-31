@@ -82,8 +82,20 @@ issue_local_menu_bar_token() {
 start_service() {
   /bin/launchctl bootstrap system "$plist_path" || return 1
   /bin/launchctl enable "system/$label" || return 1
-  /bin/launchctl kickstart -k "system/$label" || return 1
-  service_loaded
+  # RunAtLoad may already have started the helper. Keep that process and
+  # require it to own the listener specified in the bundled launchd plist.
+  local pid attempt
+  pid="$(/bin/launchctl kickstart -p "system/$label")" || return 1
+  [[ "$pid" == <-> && "$pid" -gt 1 ]] || return 1
+  for attempt in {1..40}; do
+    service_loaded || return 1
+    if /usr/sbin/lsof -nP -a -p "$pid" -iTCP@127.0.0.1:7777 -sTCP:LISTEN >/dev/null 2>&1; then
+      return 0
+    fi
+    /bin/sleep 0.25
+  done
+  echo "daemon did not open its loopback listener: $label" >&2
+  return 1
 }
 
 restore_file() {
