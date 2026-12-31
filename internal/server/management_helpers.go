@@ -293,7 +293,7 @@ func (a *App) saveConfigFileWithHistory(rel, content, comment, username string) 
 		}
 		historyID, _ = res.LastInsertId()
 	}
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+	if err := atomicWriteFile(path, []byte(content), 0o644); err != nil {
 		return historyID, err
 	}
 	if isMihomoActiveConfigRel(rel) {

@@ -58,11 +58,13 @@ func defaultApplyPlatformNetwork(ctx context.Context, a *App, cfg SetupConfig) e
 			// 渲染只读设置缓存与内嵌数据，可安全运行于恢复路径中。
 			if content := a.renderNFT(cfg); strings.TrimSpace(content) != "" {
 				path := filepath.Join(a.DataDir, "configs/network/network.nft")
-				if err := os.MkdirAll(filepath.Dir(path), 0o755); err == nil {
-					_ = os.WriteFile(path, []byte(content), 0o644)
+				if err := atomicWriteFile(path, []byte(content), 0o644); err != nil {
+					applyErr = err
 				}
 			}
-			_, applyErr = a.applyNFT(ctx)
+			if applyErr == nil {
+				_, applyErr = a.applyNFT(ctx)
+			}
 		} else if platformNetworkEUID() == 0 {
 			_, applyErr = a.clearNFT(ctx)
 		}

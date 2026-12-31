@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"context"
 	"debug/elf"
 	"debug/macho"
 	"fmt"
@@ -54,9 +55,9 @@ func (a *App) handleComponentUpdateUpload(w http.ResponseWriter, r *http.Request
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
-	if _, err := io.Copy(tmp, io.LimitReader(file, maxComponentUploadSize+1)); err != nil {
+	if _, err := copyWithLimit(tmp, file, maxComponentUploadSize); err != nil {
 		tmp.Close()
-		writeError(w, http.StatusInternalServerError, "write_failed", err.Error())
+		writeError(w, http.StatusRequestEntityTooLarge, "too_large", err.Error())
 		return
 	}
 	if err := tmp.Close(); err != nil {
@@ -71,6 +72,18 @@ func (a *App) handleComponentUpdateUpload(w http.ResponseWriter, r *http.Request
 		values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		on conflict(component) do update set current_version=excluded.current_version,latest_version=excluded.latest_version,has_update=excluded.has_update,download_url=excluded.download_url,download_digest='',verified_digest='',verified=false,verification_source=excluded.verification_source,status='running',progress=5,error_message='',last_check_time=excluded.last_check_time,updated_at=excluded.updated_at`,
 		component, a.componentCurrentVersion(component), version, true, downloadURL, "", "", false, componentVerificationSourceLocalUpload, "running", 5, "", now, now, now)
+
+	wasRunning := (component == "mosdns" || component == "mihomo") && a.Services.Status(component).Running
+	targetBin := a.componentTarget(component)
+	prevBin := ""
+	if (component == "mosdns" || component == "mihomo") && targetBin != "" && fileExists(targetBin) {
+		prevBin = targetBin + ".prev"
+		if err := copyFile(targetBin, prevBin, 0o755); err != nil {
+			prevBin = ""
+		} else {
+			defer os.Remove(prevBin)
+		}
+	}
 
 	if err := a.installUploadedComponent(component, tmpPath, header.Filename); err != nil {
 		_, _ = a.DB.Exec(`update component_update_info set status='failed',progress=5,error_message=?,updated_at=? where component=?`, err.Error(), nowString(), component)
@@ -89,11 +102,20 @@ func (a *App) handleComponentUpdateUpload(w http.ResponseWriter, r *http.Request
 	}
 
 	restarted := false
-	if component == "mosdns" || component == "mihomo" {
-		if a.Services.Status(component).Running {
-			_, _ = a.Services.Restart(r.Context(), component)
-			restarted = true
+	if wasRunning {
+		if _, err := a.Services.Restart(r.Context(), component); err != nil {
+			if prevBin != "" && fileExists(prevBin) {
+				_ = copyFile(prevBin, targetBin, 0o755)
+				rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+				_, _ = a.Services.Restart(rbCtx, component)
+				rbCancel()
+			}
+			msg := "uploaded binary failed to start; restored previous binary: " + err.Error()
+			_, _ = a.DB.Exec(`update component_update_info set status='failed',progress=100,error_message=?,updated_at=? where component=?`, msg, nowString(), component)
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": msg, "data": a.componentUpdateState(component)})
+			return
 		}
+		restarted = true
 	}
 	_, _ = a.DB.Exec(`update component_update_info set current_version=?,latest_version=?,has_update=false,download_url=?,download_digest='',verified_digest='',verified=false,verification_source=?,installed_verified_digest='',installed_verification_source=?,installed_verified_at=NULL,status='completed',progress=100,error_message='',last_check_time=?,updated_at=? where component=?`,
 		version, version, downloadURL, componentVerificationSourceLocalUpload, componentVerificationSourceLocalUpload, now, now, component)
@@ -326,7 +348,12 @@ func extractZipPreserve(src, dest string) error {
 		return err
 	}
 	defer zr.Close()
+	var totalBytes int64
 	for _, item := range zr.File {
+		mode := item.Mode()
+		if mode&os.ModeSymlink != 0 {
+			return fmt.Errorf("zip archive contains unsupported symlink entry %q", item.Name)
+		}
 		name := cleanArchivePath(item.Name)
 		if name == "" {
 			continue
@@ -338,6 +365,9 @@ func extractZipPreserve(src, dest string) error {
 			}
 			continue
 		}
+		if mode != 0 && !mode.IsRegular() {
+			return fmt.Errorf("zip archive contains unsupported non-regular entry %q", item.Name)
+		}
 		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 			return err
 		}
@@ -345,17 +375,31 @@ func extractZipPreserve(src, dest string) error {
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, item.FileInfo().Mode())
+		perm := item.FileInfo().Mode().Perm()
+		if perm == 0 {
+			perm = 0o644
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
 		if err != nil {
 			rc.Close()
 			return err
 		}
-		_, err = io.Copy(out, rc)
+		remaining := maxExtractedArchiveBytes - totalBytes
+		if remaining > maxExtractedEntryBytes {
+			remaining = maxExtractedEntryBytes
+		}
+		n, err := copyWithLimit(out, rc, remaining)
 		rc.Close()
-		out.Close()
+		closeErr := out.Close()
 		if err != nil {
+			_ = os.Remove(target)
 			return err
 		}
+		if closeErr != nil {
+			_ = os.Remove(target)
+			return closeErr
+		}
+		totalBytes += n
 	}
 	return nil
 }
@@ -372,6 +416,7 @@ func extractTarGzPreserve(src, dest string) error {
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	var totalBytes int64
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -379,6 +424,9 @@ func extractTarGzPreserve(src, dest string) error {
 		}
 		if err != nil {
 			return err
+		}
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA && h.Typeflag != tar.TypeDir {
+			return fmt.Errorf("tar archive contains unsupported non-regular entry %q", h.Name)
 		}
 		name := cleanArchivePath(h.Name)
 		if name == "" {
@@ -394,15 +442,25 @@ func extractTarGzPreserve(src, dest string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 			return err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, h.FileInfo().Mode())
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, h.FileInfo().Mode().Perm())
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(out, tr); err != nil {
-			out.Close()
+		remaining := maxExtractedArchiveBytes - totalBytes
+		if remaining > maxExtractedEntryBytes {
+			remaining = maxExtractedEntryBytes
+		}
+		n, err := copyWithLimit(out, tr, remaining)
+		closeErr := out.Close()
+		if err != nil {
+			_ = os.Remove(target)
 			return err
 		}
-		out.Close()
+		if closeErr != nil {
+			_ = os.Remove(target)
+			return closeErr
+		}
+		totalBytes += n
 	}
 	return nil
 }

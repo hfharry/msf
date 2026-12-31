@@ -89,6 +89,7 @@ func run(args []string) error {
 	fs.IntVar(lines, "lines", 100, "log lines")
 	repo := fs.String("repo", defaultGitHubRepo(), "GitHub repository for update")
 	updateURL := fs.String("url", "", "release tarball URL for update")
+	updateSHA256 := fs.String("sha256", "", "expected SHA-256 hex digest for update archive")
 	daemon := fs.Bool("d", false, "daemon mode placeholder")
 	versionFlag := fs.Bool("v", false, "print version")
 	fs.BoolVar(versionFlag, "version", false, "print version")
@@ -174,7 +175,7 @@ func run(args []string) error {
 	case "doctor":
 		return runDoctor(resolveInstalledDataDirOrDefault(*configDir, configExplicit, *serviceName), *serviceName)
 	case "update":
-		return updateRuntime(updateOptions{Repo: *repo, URL: *updateURL, Prefix: *prefix, DataDir: *configDir, DataDirExplicit: configExplicit, Host: *host, HostExplicit: hostExplicit, Port: *port, PortExplicit: portExplicit, ServiceName: *serviceName})
+		return updateRuntime(updateOptions{Repo: *repo, URL: *updateURL, SHA256: *updateSHA256, Prefix: *prefix, DataDir: *configDir, DataDirExplicit: configExplicit, Host: *host, HostExplicit: hostExplicit, Port: *port, PortExplicit: portExplicit, ServiceName: *serviceName})
 	case "service":
 		action := ""
 		if fs.NArg() > 0 {
@@ -1206,6 +1207,7 @@ func pathWithin(path, root string) bool {
 type updateOptions struct {
 	Repo            string
 	URL             string
+	SHA256          string
 	Prefix          string
 	DataDir         string
 	DataDirExplicit bool
@@ -1271,6 +1273,13 @@ func updateRuntime(opts updateOptions) error {
 		if err := downloadFile(opts.URL, archivePath); err != nil {
 			return err
 		}
+	}
+	expectedSHA256, err := resolveExpectedUpdateSHA256(opts, archiveName, tmp, downloadApp, appErr)
+	if err != nil {
+		return err
+	}
+	if err := verifyFileSHA256(archivePath, expectedSHA256); err != nil {
+		return err
 	}
 	if err := extractTarGZ(archivePath, tmp); err != nil {
 		return err
@@ -1645,6 +1654,10 @@ func downloadFile(rawURL, dest string) error {
 }
 
 func extractTarGZ(archivePath, dest string) error {
+	const (
+		maxEntryBytes   int64 = 256 << 20
+		maxArchiveBytes int64 = 512 << 20
+	)
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return err
@@ -1657,6 +1670,7 @@ func extractTarGZ(archivePath, dest string) error {
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	base, _ := filepath.Abs(dest)
+	var totalBytes int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -1672,26 +1686,132 @@ func extractTarGZ(archivePath, dest string) error {
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(abs, os.FileMode(hdr.Mode)); err != nil {
+			if err := os.MkdirAll(abs, os.FileMode(hdr.Mode).Perm()); err != nil {
 				return err
 			}
-		case tar.TypeReg:
+		case tar.TypeReg, tar.TypeRegA:
 			if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
 				return err
 			}
-			out, err := os.OpenFile(abs, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode))
+			out, err := os.OpenFile(abs, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode).Perm())
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(out, tr); err != nil {
-				_ = out.Close()
+			remaining := maxArchiveBytes - totalBytes
+			if remaining > maxEntryBytes {
+				remaining = maxEntryBytes
+			}
+			n, err := io.Copy(out, io.LimitReader(tr, remaining+1))
+			closeErr := out.Close()
+			if err != nil {
+				_ = os.Remove(abs)
 				return err
 			}
-			if err := out.Close(); err != nil {
-				return err
+			if closeErr != nil {
+				_ = os.Remove(abs)
+				return closeErr
+			}
+			if n > remaining {
+				_ = os.Remove(abs)
+				return fmt.Errorf("archive entry %q exceeds maximum allowed size", hdr.Name)
+			}
+			totalBytes += n
+		default:
+			return fmt.Errorf("archive contains unsupported non-regular entry: %s", hdr.Name)
+		}
+	}
+}
+
+func resolveExpectedUpdateSHA256(opts updateOptions, archiveName, tmpDir string, downloadApp *server.App, appErr error) (string, error) {
+	if raw := strings.TrimSpace(opts.SHA256); raw != "" {
+		return parseSHA256Digest(raw)
+	}
+	sidecarURL := opts.URL + ".sha256"
+	sidecarPath := filepath.Join(tmpDir, archiveName+".sha256")
+	var dlErr error
+	if appErr == nil && downloadApp != nil {
+		dlErr = downloadApp.DownloadFile(sidecarURL, sidecarPath, nil)
+	} else {
+		dlErr = downloadFile(sidecarURL, sidecarPath)
+	}
+	if dlErr == nil {
+		if raw, err := os.ReadFile(sidecarPath); err == nil {
+			if digest, parseErr := parseSHA256Digest(string(raw)); parseErr == nil {
+				return digest, nil
 			}
 		}
 	}
+	if strings.TrimSpace(opts.Repo) != "" {
+		if digest, err := fetchGitHubReleaseAssetSHA256(opts.Repo, archiveName); err == nil {
+			return digest, nil
+		}
+	}
+	return "", fmt.Errorf("cannot verify update archive sha256 checksum: sidecar %s unavailable and no --sha256 provided", sidecarURL)
+}
+
+func parseSHA256Digest(raw string) (string, error) {
+	text := strings.TrimSpace(raw)
+	if fields := strings.Fields(text); len(fields) > 0 {
+		text = fields[0]
+	}
+	text = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(text)), "sha256:")
+	if len(text) != 64 {
+		return "", fmt.Errorf("invalid sha256 digest %q", raw)
+	}
+	if _, err := hex.DecodeString(text); err != nil {
+		return "", fmt.Errorf("invalid sha256 digest %q: %w", raw, err)
+	}
+	return text, nil
+}
+
+func fetchGitHubReleaseAssetSHA256(repo, assetName string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/"+strings.Trim(repo, "/")+"/releases/latest", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "msf-updater")
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("github release api returned HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Assets []struct {
+			Name   string `json:"name"`
+			Digest string `json:"digest"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&payload); err != nil {
+		return "", err
+	}
+	for _, asset := range payload.Assets {
+		if asset.Name == assetName && strings.TrimSpace(asset.Digest) != "" {
+			return parseSHA256Digest(asset.Digest)
+		}
+	}
+	return "", fmt.Errorf("release metadata does not provide sha256 digest for %s", assetName)
+}
+
+func verifyFileSHA256(path, expectedHex string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(actual, expectedHex) {
+		return fmt.Errorf("update archive sha256 checksum mismatch: got %s, want %s", actual, expectedHex)
+	}
+	return nil
 }
 
 func findFile(root, name string) (string, error) {

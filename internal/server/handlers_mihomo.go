@@ -392,17 +392,21 @@ func (a *App) handleMihomoProviderConfig(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *App) handleMihomoProviderConfigPut(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req map[string]any
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if err := a.updateMihomoConfigSections(req, "rule-providers"); err != nil {
+	restarted, err := a.applyMihomoConfigMutation(r.Context(), false, func() error {
+		return a.updateMihomoConfigSections(req, "rule-providers")
+	})
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "write_failed", err.Error())
 		return
 	}
-	_, _ = a.Services.Restart(r.Context(), "mihomo")
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "restart_required": false, "data": a.mihomoRuleProvidersPayload()})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "restart_required": false, "restarted": restarted, "data": a.mihomoRuleProvidersPayload()})
 }
 
 func (a *App) handleMihomoRulesConfig(w http.ResponseWriter, r *http.Request) {

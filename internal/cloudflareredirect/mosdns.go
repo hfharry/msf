@@ -117,7 +117,7 @@ func RemoveInjection(ctx context.Context, dataDir string, restart bool) error {
 	}
 	content := removeMarkedBlock(string(b), includeBegin, includeEnd)
 	content = removeMarkedBlock(content, directBegin, directEnd)
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := writeFileAtomic(path, []byte(content), 0o644); err != nil {
 		return err
 	}
 	st, _ := LoadState(dataDir)
@@ -159,13 +159,10 @@ func writeRuleFile(dataDir string, domains, v4, v6 []string) error {
 			b6.WriteByte('\n')
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(RulePath(dataDir)), 0o755); err != nil {
+	if err := writeFileAtomic(RulePath(dataDir), []byte(b4.String()), 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(RulePath(dataDir), []byte(b4.String()), 0o644); err != nil {
-		return err
-	}
-	return os.WriteFile(RulePathV6(dataDir), []byte(b6.String()), 0o644)
+	return writeFileAtomic(RulePathV6(dataDir), []byte(b6.String()), 0o644)
 }
 
 func writeSubConfig(dataDir string) error {
@@ -193,10 +190,7 @@ func writeSubConfig(dataDir string) error {
         exec: $cloudflare_redirect_rewrite_v6
 `
 	path := SubConfigPath(dataDir)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(content), 0o644)
+	return writeFileAtomic(path, []byte(content), 0o644)
 }
 
 func ReconcileInjectionIfEnabled(dataDir string) error {
@@ -242,7 +236,7 @@ func injectMosDNSConfig(dataDir string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(content), 0o644)
+	return writeFileAtomic(path, []byte(content), 0o644)
 }
 
 func injectInclude(content string) (string, error) {

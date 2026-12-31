@@ -792,6 +792,16 @@ func (a *App) handleComponentUpdateRun(w http.ResponseWriter, r *http.Request) {
 		downloadURL = a.componentDownloadURL(component)
 	}
 	wasRunning := component != "zashboard" && component != "ui" && a.Services.Status(component).Running
+	targetBin := a.componentTarget(component)
+	prevBin := ""
+	if (component == "mosdns" || component == "mihomo") && targetBin != "" && fileExists(targetBin) {
+		prevBin = targetBin + ".prev"
+		if err := copyFile(targetBin, prevBin, 0o755); err != nil {
+			prevBin = ""
+		} else {
+			defer os.Remove(prevBin)
+		}
+	}
 	_, _ = a.DB.Exec(`insert into component_update_info(component,current_version,latest_version,has_update,download_url,download_digest,verified_digest,verified,verification_source,release_body,status,progress,error_message,created_at,updated_at)
 		values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		on conflict(component) do update set current_version=excluded.current_version,latest_version=excluded.latest_version,download_url=excluded.download_url,download_digest=excluded.download_digest,verified_digest='',verified=false,verification_source=excluded.verification_source,release_body=excluded.release_body,status='running',progress=5,error_message='',updated_at=excluded.updated_at`,
@@ -822,8 +832,15 @@ func (a *App) handleComponentUpdateRun(w http.ResponseWriter, r *http.Request) {
 	restarted := false
 	if wasRunning {
 		if _, err := a.Services.Restart(r.Context(), component); err != nil {
-			_, _ = a.DB.Exec(`update component_update_info set status='failed', progress=100, error_message=?, updated_at=? where component=?`, "installed but restart failed: "+err.Error(), nowString(), component)
-			writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": "installed but restart failed: " + err.Error(), "data": a.componentUpdateState(component)})
+			if prevBin != "" && fileExists(prevBin) {
+				_ = copyFile(prevBin, targetBin, 0o755)
+				rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+				_, _ = a.Services.Restart(rbCtx, component)
+				rbCancel()
+			}
+			msg := "installed but restart failed; restored previous binary: " + err.Error()
+			_, _ = a.DB.Exec(`update component_update_info set status='failed', progress=100, error_message=?, updated_at=? where component=?`, msg, nowString(), component)
+			writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": msg, "data": a.componentUpdateState(component)})
 			return
 		}
 		restarted = true

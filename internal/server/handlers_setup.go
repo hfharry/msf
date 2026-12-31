@@ -256,17 +256,25 @@ func (a *App) handleSetupPutConfig(w http.ResponseWriter, r *http.Request) {
 	a.SetConfiguredRuntimeDesired(cfg)
 	var cacheTx *fakeIPCacheInvalidation
 	rollbackSetup := func() {
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		defer rbCancel()
 		_, _ = a.DB.Exec(`delete from system_setups where id=?`, setupID)
 		if hasExisting {
 			a.SetConfiguredRuntimeDesired(existing)
 			_ = a.writeGeneratedConfigs(existing)
-			_ = setupApplyProxyNetworkState(a, r.Context(), existing)
+			_ = a.applyNFTProxyPolicySwitches(existing)
+			_ = setupApplyProxyNetworkState(a, rbCtx, existing)
+			for _, name := range managedServiceNames() {
+				if a.Services.Status(name).Running {
+					_, _ = a.Services.Restart(rbCtx, name)
+				}
+			}
 		} else {
 			a.Services.setDesired("mihomo", false)
 			a.Services.setDesired("mosdns", false)
 			a.setSetting(nftDesiredKey, "false")
 		}
-		_ = cacheTx.rollback(r.Context(), a)
+		_ = cacheTx.rollback(rbCtx, a)
 	}
 	if hasExisting && fakeIPPrefixChanged(existing, cfg) {
 		cacheTx, err = a.beginFakeIPCacheInvalidation(r.Context())

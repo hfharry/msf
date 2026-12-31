@@ -202,6 +202,10 @@ if [ "$USE_SYSTEMD" = "1" ]; then
   systemctl enable "$SERVICE_NAME" >/dev/null
   if [ "$START_SERVICE" = "1" ]; then
     systemctl restart "$SERVICE_NAME"
+    if ! systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+      echo "error: service $SERVICE_NAME is not active after restart; rolling back" >&2
+      exit 1
+    fi
   fi
   ROLLBACK_NEEDED="0"
   rm -f "$BIN_BAK" "$UNIT_BAK"

@@ -121,11 +121,21 @@ func (a *App) handleSettingsStructuredPut(w http.ResponseWriter, r *http.Request
 			a.SetConfiguredRuntimeDesired(cfg)
 			var cacheTx *fakeIPCacheInvalidation
 			rollbackSetup := func() {
+				rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+				defer rbCancel()
 				_, _ = a.DB.Exec(`delete from system_setups where id=?`, setupID)
 				a.SetConfiguredRuntimeDesired(previous)
 				_ = a.writeGeneratedConfigs(previous)
-				_ = setupApplyProxyNetworkState(a, r.Context(), previous)
-				_ = cacheTx.rollback(r.Context(), a)
+				_ = a.applyNFTProxyPolicySwitches(previous)
+				_ = setupApplyProxyNetworkState(a, rbCtx, previous)
+				if restartRequired || regenerateRequired {
+					for _, name := range managedServiceNames() {
+						if a.Services.Status(name).Running {
+							_, _ = a.Services.Restart(rbCtx, name)
+						}
+					}
+				}
+				_ = cacheTx.rollback(rbCtx, a)
 			}
 			if setupExists && fakeIPPrefixChanged(previous, cfg) {
 				cacheTx, err = a.beginFakeIPCacheInvalidation(r.Context())

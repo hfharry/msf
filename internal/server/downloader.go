@@ -485,8 +485,9 @@ func extractGzipBinary(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, reader); err != nil {
+	if _, err := copyWithLimit(out, reader, maxExtractedEntryBytes); err != nil {
 		_ = out.Close()
+		_ = os.Remove(dst)
 		return err
 	}
 	if err := out.Close(); err != nil {
@@ -749,6 +750,7 @@ func untarGz(src, dest string) error {
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	var totalBytes int64
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -756,6 +758,9 @@ func untarGz(src, dest string) error {
 		}
 		if err != nil {
 			return err
+		}
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA && h.Typeflag != tar.TypeDir {
+			return fmt.Errorf("archive contains unsupported non-regular entry %q", h.Name)
 		}
 		name := filepath.Base(h.Name)
 		if name == "" || name == "." {
@@ -769,15 +774,25 @@ func untarGz(src, dest string) error {
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return err
 		}
-		out, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, h.FileInfo().Mode())
+		out, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, h.FileInfo().Mode().Perm())
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(out, tr); err != nil {
-			out.Close()
+		remaining := maxExtractedArchiveBytes - totalBytes
+		if remaining > maxExtractedEntryBytes {
+			remaining = maxExtractedEntryBytes
+		}
+		n, err := copyWithLimit(out, tr, remaining)
+		closeErr := out.Close()
+		if err != nil {
+			_ = os.Remove(path)
 			return err
 		}
-		out.Close()
+		if closeErr != nil {
+			_ = os.Remove(path)
+			return closeErr
+		}
+		totalBytes += n
 	}
 	return nil
 }
