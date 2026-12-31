@@ -65,6 +65,8 @@ func (a *App) handleMosDNSRuleSourceGet(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *App) handleMosDNSRuleSourceCreate(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req mosDNSRuleSource
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -119,6 +121,8 @@ func (a *App) handleMosDNSRuleSourceCreate(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *App) handleMosDNSRuleSourcePut(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	id := r.PathValue("id")
 	current, ok := a.findMosDNSRuleSource(id)
 	if !ok {
@@ -183,6 +187,8 @@ func (a *App) handleMosDNSRuleSourcePut(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *App) handleMosDNSRuleSourceDelete(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	id := r.PathValue("id")
 	source, ok := a.findMosDNSRuleSource(id)
 	if !ok {
@@ -229,6 +235,8 @@ func (a *App) handleMosDNSRuleSourceDelete(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *App) handleMosDNSRuleSourceUpdate(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	source, ok := a.findMosDNSRuleSource(r.PathValue("id"))
 	if !ok {
 		writeError(w, http.StatusNotFound, "not_found", "rule source not found")
@@ -243,6 +251,8 @@ func (a *App) handleMosDNSRuleSourceUpdate(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *App) handleMosDNSRuleSourcesUpdateAll(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	onlyEnabled := r.URL.Query().Get("all") != "true"
 	sources := a.filteredMosDNSRuleSources(r)
 	var updated []mosDNSRuleSource
