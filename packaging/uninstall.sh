@@ -93,6 +93,15 @@ fi
 SERVICE_PATH="/etc/systemd/system/$SERVICE_NAME.service"
 BIN_DEST="$PREFIX/bin/$APP_NAME"
 
+if [ "$PURGE" = "1" ] && [ "$KEEP_DATA" = "1" ]; then
+  echo "--purge and --keep-data cannot be used together" >&2
+  exit 2
+fi
+if [ "$PURGE" = "1" ] && [ "$YES" != "1" ] && [ ! -t 0 ]; then
+  echo "refusing to purge data directory in non-interactive mode without --yes" >&2
+  exit 1
+fi
+
 if [ -x "$BIN_DEST" ]; then
   set -- uninstall --prefix "$PREFIX" --service-name "$SERVICE_NAME"
   [ "$DATA_DIR_SET" = "1" ] && set -- "$@" --config "$DATA_DIR"
@@ -102,14 +111,6 @@ if [ -x "$BIN_DEST" ]; then
   exec "$BIN_DEST" "$@"
 fi
 
-if [ "$PURGE" = "1" ] && [ "$KEEP_DATA" = "1" ]; then
-  echo "--purge and --keep-data cannot be used together" >&2
-  exit 2
-fi
-if [ "$PURGE" = "1" ] && [ "$YES" != "1" ] && [ ! -t 0 ]; then
-  echo "refusing to purge data directory in non-interactive mode without --yes" >&2
-  exit 1
-fi
 if [ "$PURGE" != "1" ] && [ "$KEEP_DATA" != "1" ]; then
   if [ -t 0 ]; then
     printf 'Remove MSF data directory %s? This deletes configs, database, logs, components, and zashboard. [y/N]: ' "$DATA_DIR"

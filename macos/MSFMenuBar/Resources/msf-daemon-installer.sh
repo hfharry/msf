@@ -79,6 +79,53 @@ issue_local_menu_bar_token() {
   echo "$output"
 }
 
+start_service() {
+  /bin/launchctl bootstrap system "$plist_path" || return 1
+  /bin/launchctl enable "system/$label" || return 1
+  # RunAtLoad may already have started the helper. Keep that process and
+  # require it to own the listener specified in the bundled launchd plist.
+  local pid attempt
+  pid="$(/bin/launchctl kickstart -p "system/$label")" || return 1
+  [[ "$pid" == <-> && "$pid" -gt 1 ]] || return 1
+  for attempt in {1..40}; do
+    service_loaded || return 1
+    if /usr/sbin/lsof -nP -a -p "$pid" -iTCP@127.0.0.1:7777 -sTCP:LISTEN >/dev/null 2>&1; then
+      return 0
+    fi
+    /bin/sleep 0.25
+  done
+  echo "daemon did not open its loopback listener: $label" >&2
+  return 1
+}
+
+restore_file() {
+  if [[ -f "$1" ]]; then
+    /bin/cp -p "$1" "$2"
+  else
+    /bin/rm -f "$2"
+  fi
+}
+
+restore_installation() {
+  stop_service
+  wait_until_unloaded || return 1
+  restore_file "$backup_dir/helper" "$helper_path" || return 1
+  restore_file "$backup_dir/plist" "$plist_path" || return 1
+  if (( was_loaded )); then
+    start_service || return 1
+  fi
+  echo "restored previous daemon installation" >&2
+}
+
+finish_install() {
+  if (( rollback_needed )) && ! restore_installation; then
+    echo "daemon recovery failed; backups retained at $backup_dir" >&2
+    return 1
+  fi
+  /bin/rm -f "$backup_dir/helper" "$backup_dir/plist"
+  /bin/rmdir "$backup_dir"
+}
+
 case "$action" in
   install|repair)
     if [[ -z "$app_bundle" ]]; then
@@ -96,12 +143,21 @@ case "$action" in
       exit 1
     fi
 
+    rollback_needed=0
+    was_loaded=0
+    if service_loaded; then was_loaded=1; fi
+    backup_dir="$(/usr/bin/mktemp -d /private/tmp/msf-repair.XXXXXXXX)"
+    trap finish_install EXIT
+    if [[ -f "$helper_path" ]]; then /bin/cp -p "$helper_path" "$backup_dir/helper"; fi
+    if [[ -f "$plist_path" ]]; then /bin/cp -p "$plist_path" "$backup_dir/plist"; fi
+
     stop_service
     if ! wait_until_unloaded; then
       echo "existing launchd job did not unload: $label" >&2
       print_launchd_diagnostics
       exit 1
     fi
+    rollback_needed=1
     /usr/bin/install -d -o root -g wheel -m 0755 /Library/PrivilegedHelperTools /Library/LaunchDaemons
     /usr/bin/install -d -o root -g wheel -m 0750 "$data_path"
     /usr/bin/install -d -o root -g wheel -m 0755 "$log_path"
@@ -112,18 +168,13 @@ case "$action" in
     remove_quarantine "$plist_path"
     /usr/bin/codesign --verify --strict "$helper_path" >/dev/null
     /usr/bin/plutil -lint "$plist_path" >/dev/null
+    if ! start_service; then
+      print_launchd_diagnostics
+      exit 1
+    fi
+    # Leave the previous pairing intact if launchd rejects this installation.
     local_menu_bar_token="$(issue_local_menu_bar_token)"
-    if ! /bin/launchctl bootstrap system "$plist_path"; then
-      print_launchd_diagnostics
-      exit 1
-    fi
-    /bin/launchctl enable "system/$label"
-    /bin/launchctl kickstart -k "system/$label"
-    if ! service_loaded; then
-      echo "launchd job is not loaded after bootstrap: $label" >&2
-      print_launchd_diagnostics
-      exit 1
-    fi
+    rollback_needed=0
     echo "installed:$label"
     echo "$local_menu_bar_token"
     ;;
@@ -136,6 +187,10 @@ case "$action" in
     ;;
   uninstall)
     stop_service
+    if ! wait_until_unloaded; then
+      echo "refusing to uninstall a loaded daemon: $label" >&2
+      exit 1
+    fi
     /bin/rm -f "$plist_path" "$helper_path"
     echo "uninstalled:$label:data-preserved:$data_path"
     ;;

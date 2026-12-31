@@ -140,12 +140,7 @@ func run(args []string) error {
 		}
 		return serve(*configDir, *host, *port)
 	case "init", "migrate":
-		app, err := server.New(serverOptions(*configDir))
-		if err != nil {
-			return err
-		}
-		defer app.Close()
-		return app.EnsureBaseLayout()
+		return server.MigrateDataDir(serverOptions(*configDir))
 	case "reset-password":
 		dataDir := *configDir
 		if !configExplicit {
@@ -1037,8 +1032,7 @@ func confirmRemoveDataDir(dataDir string) (bool, error) {
 }
 
 func defaultInputIsTerminal() bool {
-	info, err := os.Stdin.Stat()
-	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
+	return term.IsTerminal(int(os.Stdin.Fd()))
 }
 
 func stopOwnedRuntimeProcesses(dataDir string, timeout time.Duration) error {

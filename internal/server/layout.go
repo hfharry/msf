@@ -1,13 +1,33 @@
 package server
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
 )
 
+const sqliteBusyTimeoutMS = 10000
+
 func databasePath(dataDir string) string {
 	return filepath.Join(dataDir, "database", "msf.db")
+}
+
+// openSQLiteDB opens a single-connection SQLite handle with a shared busy
+// timeout so concurrent readers/writers wait instead of failing immediately.
+func openSQLiteDB(dbPath string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	if _, err := db.Exec(fmt.Sprintf("pragma busy_timeout = %d", sqliteBusyTimeoutMS)); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("configure sqlite busy_timeout: %w", err)
+	}
+	return db, nil
 }
 
 func (a *App) ensureRuntimeLayout() error {
