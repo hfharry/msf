@@ -95,3 +95,55 @@ func TestLinuxStartupReadiness(t *testing.T) {
 		})
 	}
 }
+
+func TestDNSReadinessRequiresBothConfiguredTransports(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 not available: %v", err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	config := fmt.Sprintf("plugins:\n  - type: tcp_server\n    args: {listen: \"[::1]:%[1]d\"}\n  - type: udp_server\n    args: {listen: \"[::1]:%[1]d\"}\n", port)
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	probe := configuredStartupProbe("mosdns", path)
+	if probe == nil || probe.ready(os.Getpid()) {
+		t.Fatal("TCP alone satisfied a dual transport configuration")
+	}
+	packet, err := net.ListenPacket("udp6", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packet.Close()
+	if !probe.ready(os.Getpid()) {
+		t.Fatal("did not recognize owned IPv6 TCP and UDP sockets")
+	}
+}
+
+func TestLinuxPendingStartIsNotRunning(t *testing.T) {
+	a := newTestApp(t)
+	defer a.Services.Shutdown(context.Background())
+	installTestMihomoBinary(t, a, "exec sleep 15\n")
+	entered, release := make(chan struct{}), make(chan struct{})
+	a.Services.startupProbe = func(string, string) *startupProbe {
+		return &startupProbe{target: "fixture", ready: func(int) bool { close(entered); <-release; return true }}
+	}
+	result := make(chan error, 1)
+	go func() { _, err := a.Services.Start(t.Context(), "mihomo"); result <- err }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("probe did not start")
+	}
+	st := a.Services.Status("mihomo")
+	close(release)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if st.Status != "starting" || st.Running || st.PID <= 0 {
+		t.Fatalf("pending launch reported %+v", st)
+	}
+}
