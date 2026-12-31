@@ -107,6 +107,7 @@ func TestManagedPIDWriteFailureReapsChild(t *testing.T) {
 
 func TestCanceledRestartReturnsFailure(t *testing.T) {
 	app := newTestApp(t)
+	app.Services.startupProbe = nil // Fixture does not bind the managed config ports.
 	installTestMihomoBinary(t, app, "exec sleep 10\n")
 	sm := app.Services
 	defer sm.Shutdown(context.Background())
@@ -124,6 +125,7 @@ func TestCanceledRestartReturnsFailure(t *testing.T) {
 
 func TestShortCrashesIncreaseDelay(t *testing.T) {
 	app := newTestApp(t)
+	app.Services.startupProbe = nil // Fixture does not bind the managed config ports.
 	log := filepath.Join(app.DataDir, "starts")
 	installTestMihomoBinary(t, app, "echo started >> '"+log+"'\nexec sleep 0.65\n")
 	defer app.Services.Shutdown(context.Background())
@@ -152,6 +154,7 @@ func TestShortCrashesIncreaseDelay(t *testing.T) {
 
 func TestFailedManualRestartPreservesPendingRetry(t *testing.T) {
 	a := newTestApp(t)
+	a.Services.startupProbe = nil // Fixture does not bind the managed config ports.
 	installTestMihomoBinary(t, a, "exec sleep 0.65\n")
 	sm := a.Services
 	defer sm.Shutdown(context.Background())

@@ -19,9 +19,16 @@ import (
 )
 
 type ServiceManager struct {
-	app   *App
-	mu    sync.Mutex
-	procs map[string]*exec.Cmd
+	// Per-service locks isolate MosDNS and Mihomo lifecycle operations while
+	// sm.mu stays a short leaf lock. Lock order is always svcLock(name) -> sm.mu.
+	svcLocks      map[string]*sync.Mutex
+	launchCancels map[string]chan struct{}
+	cancelEpoch   map[string]uint64
+	starting      sync.Map
+	startupProbe  func(string, string) *startupProbe
+	app           *App
+	mu            sync.Mutex
+	procs         map[string]*exec.Cmd
 	// Each pending timer belongs to a single service and is invalidated by a stop.
 	restartTimers map[string]*time.Timer
 	lastBackoff   map[string]time.Duration
@@ -64,11 +71,38 @@ type ServiceStatus struct {
 
 func NewServiceManager(app *App) *ServiceManager {
 	return &ServiceManager{
+		svcLocks:       map[string]*sync.Mutex{},
+		launchCancels:  map[string]chan struct{}{},
+		cancelEpoch:    map[string]uint64{},
+		startupProbe:   configuredStartupProbe,
 		app:            app,
 		procs:          map[string]*exec.Cmd{},
 		restartTimers:  map[string]*time.Timer{},
 		lastBackoff:    map[string]time.Duration{},
 		deliberateStop: map[string]bool{},
+	}
+}
+
+func (sm *ServiceManager) serviceLock(name string) *sync.Mutex {
+	name = normalizeServiceName(name)
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.svcLocks == nil {
+		sm.svcLocks = map[string]*sync.Mutex{}
+	}
+	lock := sm.svcLocks[name]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		sm.svcLocks[name] = lock
+	}
+	return lock
+}
+
+func (sm *ServiceManager) cancelLaunchLocked(name string) {
+	sm.cancelEpoch[name]++
+	if ch := sm.launchCancels[name]; ch != nil {
+		delete(sm.launchCancels, name)
+		close(ch)
 	}
 }
 
@@ -87,8 +121,14 @@ func (sm *ServiceManager) Status(name string) ServiceStatus {
 	}
 	pid := readPID(spec.PIDFile)
 	if pid > 0 && processAliveCross(pid) {
-		status.Running = true
 		status.PID = pid
+		if val, ok := sm.starting.Load(normalizeServiceName(name)); ok {
+			if startingPID, _ := val.(int64); startingPID == int64(pid) {
+				status.Status = "starting"
+				return status
+			}
+		}
+		status.Running = true
 		status.Status = "running"
 		if metrics, ok := processResourceSnapshot(pid); ok {
 			status.Uptime = metrics.Uptime
@@ -107,16 +147,22 @@ func (sm *ServiceManager) Status(name string) ServiceStatus {
 }
 
 func (sm *ServiceManager) Start(ctx context.Context, name string) (ServiceStatus, error) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-	return sm.startLocked(ctx, normalizeServiceName(name))
+	name = normalizeServiceName(name)
+	lock := sm.serviceLock(name)
+	lock.Lock()
+	defer lock.Unlock()
+	return sm.startWithServiceLock(ctx, name)
 }
 
-func (sm *ServiceManager) startLocked(ctx context.Context, name string) (ServiceStatus, error) {
+func (sm *ServiceManager) startWithServiceLock(ctx context.Context, name string) (ServiceStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return sm.Status(name), err
 	}
-	if sm.shuttingDown {
+	sm.mu.Lock()
+	shuttingDown := sm.shuttingDown
+	startEpoch := sm.cancelEpoch[name]
+	sm.mu.Unlock()
+	if shuttingDown {
 		return sm.Status(name), errors.New("service manager is shutting down")
 	}
 	spec, err := sm.spec(name)
@@ -124,6 +170,11 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 		return sm.Status(name), err
 	}
 	if st := sm.Status(name); st.Running {
+		if sm.startupProbe != nil {
+			if probe := sm.startupProbe(name, spec.Config); probe != nil && !probe.ready(st.PID) {
+				return st, fmt.Errorf("%s is running but not ready on %s", name, probe.target)
+			}
+		}
 		sm.setDesired(name, true)
 		sm.app.afterServiceStart(name)
 		return st, nil
@@ -141,6 +192,10 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 		if dns53.Status == "blocked" {
 			return sm.Status(name), fmt.Errorf("mosdns cannot bind 53: %s", dns53.Message)
 		}
+	}
+	var probe *startupProbe
+	if sm.startupProbe != nil {
+		probe = sm.startupProbe(name, spec.Config)
 	}
 	if err := os.MkdirAll(filepath.Dir(spec.Stdout), 0755); err != nil {
 		return sm.Status(name), err
@@ -170,16 +225,43 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 		stderr.Close()
 		return sm.Status(name), err
 	}
+	if probe != nil {
+		sm.starting.Store(name, int64(cmd.Process.Pid))
+		defer sm.starting.Delete(name)
+	}
 	if err := atomicWriteAssistantFile(spec.PIDFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644); err != nil {
-		// No waiter owns this child yet. Reap it before releasing the start lock.
-		killErr := cmd.Process.Kill()
+		// No waiter owns this child yet. Reap its group before releasing the service lock.
+		killErr := signalManagedProcess(cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
 		stdout.Close()
 		stderr.Close()
 		return sm.Status(name), fmt.Errorf("record %s PID: %w", name, errors.Join(err, killErr))
 	}
+	sm.mu.Lock()
+	if sm.shuttingDown || sm.cancelEpoch[name] != startEpoch {
+		sm.mu.Unlock()
+		_ = signalManagedProcess(cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		removePIDFileIfMatches(spec.PIDFile, cmd.Process.Pid)
+		stdout.Close()
+		stderr.Close()
+		if sm.shuttingDown {
+			return sm.Status(name), errors.New("service manager is shutting down")
+		}
+		return sm.Status(name), errors.New("startup cancelled")
+	}
+	cancelCh := make(chan struct{})
 	sm.procs[name] = cmd
+	sm.launchCancels[name] = cancelCh
 	delete(sm.deliberateStop, name)
+	sm.mu.Unlock()
+	defer func() {
+		sm.mu.Lock()
+		if sm.launchCancels[name] == cancelCh {
+			delete(sm.launchCancels, name)
+		}
+		sm.mu.Unlock()
+	}()
 	startedAt := time.Now()
 	waitDone := make(chan struct{})
 	go func() {
@@ -189,9 +271,9 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 		stderr.Close()
 		close(waitDone)
 		sm.mu.Lock()
-		defer sm.mu.Unlock()
 		// A restart may already have installed a replacement while we waited.
 		if sm.procs[name] != cmd {
+			sm.mu.Unlock()
 			return
 		}
 		delete(sm.procs, name)
@@ -199,28 +281,33 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 		deliberate := sm.deliberateStop[name]
 		delete(sm.deliberateStop, name)
 		if deliberate || sm.shuttingDown || sm.app.setting(serviceDesiredKey(name), "") != "true" {
+			sm.mu.Unlock()
 			return
 		}
 		if uptime >= autoRestartStableUptime {
 			delete(sm.lastBackoff, name)
 		}
 		sm.scheduleRestartLocked(name)
+		sm.mu.Unlock()
 	}()
-	timer := time.NewTimer(300 * time.Millisecond)
-	exitedDuringStartup := false
-	select {
-	case <-waitDone:
-		exitedDuringStartup = true
-		timer.Stop()
-	case <-timer.C:
+	ready, startErr := waitForStartup(waitDone, cancelCh, cmd.Process.Pid, probe)
+	if startErr != nil {
+		// Kill the whole managed process group so non-exec wrappers leave no orphan children.
+		if err := signalManagedProcess(cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+			return sm.Status(name), errors.Join(startErr, err)
+		}
 		select {
 		case <-waitDone:
-			exitedDuringStartup = true
-		default:
+		case <-time.After(2 * time.Second):
+			return sm.Status(name), fmt.Errorf("%w; child did not exit", startErr)
 		}
 	}
+	if !ready {
+		removePIDFileIfMatches(spec.PIDFile, cmd.Process.Pid)
+	}
+	sm.starting.Delete(name)
 	st := sm.Status(name)
-	if !exitedDuringStartup && st.Running {
+	if ready && st.Running && st.PID == cmd.Process.Pid {
 		sm.setDesired(name, true)
 		sm.app.afterServiceStart(name)
 		return st, nil
@@ -237,10 +324,13 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 	if len(lines) > 8 {
 		lines = lines[len(lines)-8:]
 	}
-	if len(lines) > 0 {
-		return st, fmt.Errorf("%s exited after start: %s", name, strings.Join(lines, "\n"))
+	if startErr == nil {
+		startErr = errors.New("exited after start")
 	}
-	return st, fmt.Errorf("%s exited after start", name)
+	if len(lines) > 0 {
+		return st, fmt.Errorf("%s %w: %s", name, startErr, strings.Join(lines, "\n"))
+	}
+	return st, fmt.Errorf("%s %w", name, startErr)
 }
 
 func (sm *ServiceManager) Stop(ctx context.Context, name string) (ServiceStatus, error) {
@@ -248,12 +338,18 @@ func (sm *ServiceManager) Stop(ctx context.Context, name string) (ServiceStatus,
 }
 
 func (sm *ServiceManager) stop(ctx context.Context, name string, persistDesired bool) (ServiceStatus, error) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
 	name = normalizeServiceName(name)
+	// Signal any pending startup to abort before waiting on the service lock.
+	sm.mu.Lock()
+	sm.deliberateStop[name] = true
 	sm.cancelRestartLocked(name)
 	delete(sm.lastBackoff, name)
-	return sm.stopLocked(ctx, name, persistDesired)
+	sm.cancelLaunchLocked(name)
+	sm.mu.Unlock()
+	lock := sm.serviceLock(name)
+	lock.Lock()
+	defer lock.Unlock()
+	return sm.stopWithServiceLock(ctx, name, persistDesired)
 }
 
 func (sm *ServiceManager) cancelRestartLocked(name string) {
@@ -263,7 +359,7 @@ func (sm *ServiceManager) cancelRestartLocked(name string) {
 	}
 }
 
-func (sm *ServiceManager) stopLocked(ctx context.Context, name string, persistDesired bool) (ServiceStatus, error) {
+func (sm *ServiceManager) stopWithServiceLock(ctx context.Context, name string, persistDesired bool) (ServiceStatus, error) {
 	spec, err := sm.spec(name)
 	if err != nil {
 		return sm.Status(name), err
@@ -271,7 +367,9 @@ func (sm *ServiceManager) stopLocked(ctx context.Context, name string, persistDe
 	// Mark the intent before signaling so the exit waiter treats the death
 	// as deliberate and never queues an auto-restart — even when the desired
 	// state intentionally stays "true" (StopAll / restart flows).
+	sm.mu.Lock()
 	sm.deliberateStop[name] = true
+	sm.mu.Unlock()
 	pid := readPID(spec.PIDFile)
 	if pid <= 0 {
 		if persistDesired {
@@ -279,15 +377,14 @@ func (sm *ServiceManager) stopLocked(ctx context.Context, name string, persistDe
 		}
 		return sm.Status(name), nil
 	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
+	if !processAliveCross(pid) {
 		_ = os.Remove(spec.PIDFile)
 		if persistDesired {
 			sm.setDesired(name, false)
 		}
 		return sm.Status(name), nil
 	}
-	termErr := proc.Signal(syscall.SIGTERM)
+	termErr := signalManagedProcess(pid, syscall.SIGTERM)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if !processAliveCross(pid) {
@@ -303,7 +400,7 @@ func (sm *ServiceManager) stopLocked(ctx context.Context, name string, persistDe
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	killErr := proc.Signal(syscall.SIGKILL)
+	killErr := signalManagedProcess(pid, syscall.SIGKILL)
 	killDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(killDeadline) {
 		if !processAliveCross(pid) {
@@ -326,27 +423,35 @@ func (sm *ServiceManager) stopLocked(ctx context.Context, name string, persistDe
 }
 
 func (sm *ServiceManager) Restart(ctx context.Context, name string) (ServiceStatus, error) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
 	name = normalizeServiceName(name)
+	sm.mu.Lock()
+	sm.cancelLaunchLocked(name)
+	sm.mu.Unlock()
+	lock := sm.serviceLock(name)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := ctx.Err(); err != nil {
 		return sm.Status(name), err
 	}
-	st, err := sm.stopLocked(ctx, name, false)
+	st, err := sm.stopWithServiceLock(ctx, name, false)
 	if err != nil {
 		// A signal may already have arrived. Keep recovery enabled if the
 		// service was still desired and exits after the caller gives up.
+		sm.mu.Lock()
 		delete(sm.deliberateStop, name)
+		sm.mu.Unlock()
 		return st, err
 	}
 	// Keep a pending retry until the replacement is running. A launch
 	// failure before cmd.Start has no exit waiter to schedule recovery.
-	st, err = sm.startLocked(ctx, name)
+	st, err = sm.startWithServiceLock(ctx, name)
+	sm.mu.Lock()
 	if err == nil {
 		sm.cancelRestartLocked(name)
 	} else if sm.app.setting(serviceDesiredKey(name), "") == "true" {
 		sm.scheduleRestartLocked(name)
 	}
+	sm.mu.Unlock()
 	return st, err
 }
 
@@ -369,6 +474,12 @@ func (sm *ServiceManager) StopAll(ctx context.Context) error {
 func (sm *ServiceManager) Shutdown(ctx context.Context) error {
 	sm.mu.Lock()
 	sm.shuttingDown = true
+	for name := range sm.restartTimers {
+		sm.cancelRestartLocked(name)
+	}
+	for name := range sm.launchCancels {
+		sm.cancelLaunchLocked(name)
+	}
 	sm.mu.Unlock()
 	return sm.StopAll(ctx)
 }
@@ -399,19 +510,27 @@ func (sm *ServiceManager) scheduleRestartLocked(name string) {
 	sm.lastBackoff[name] = delay
 	var timer *time.Timer
 	timer = time.AfterFunc(delay, func() {
+		lock := sm.serviceLock(name)
+		lock.Lock()
+		defer lock.Unlock()
 		sm.mu.Lock()
-		defer sm.mu.Unlock()
 		if sm.restartTimers[name] != timer {
+			sm.mu.Unlock()
 			return
 		}
 		delete(sm.restartTimers, name)
-		if sm.shuttingDown || sm.app.setting(serviceDesiredKey(name), "") != "true" || sm.Status(name).Running {
+		shouldStart := !sm.shuttingDown && sm.app.setting(serviceDesiredKey(name), "") == "true" && !sm.Status(name).Running
+		sm.mu.Unlock()
+		if !shouldStart {
 			return
 		}
-		if _, err := sm.startLocked(context.Background(), name); err != nil {
+		if _, err := sm.startWithServiceLock(context.Background(), name); err != nil {
+			sm.mu.Lock()
 			sm.scheduleRestartLocked(name)
+			nextWait := sm.lastBackoff[name].String()
+			sm.mu.Unlock()
 			sm.app.LogError("server/process.go", "子服务自动重启失败，继续退避重试", map[string]any{
-				"service": name, "error": err.Error(), "next_wait": sm.lastBackoff[name].String(),
+				"service": name, "error": err.Error(), "next_wait": nextWait,
 			})
 			return
 		}

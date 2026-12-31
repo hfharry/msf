@@ -41,7 +41,9 @@ export default function MihomoPage() {
   const overviewQuery = useApiPath<any>("/api/v1/mihomo/overview", [], 3000);
   const overview = apiData<any>(overviewQuery.data, {});
   const service = overview.service || overview;
-  const running = Boolean(overview.running ?? service.running ?? overview.status === "running");
+  const statusText = String(overview.status ?? service.status ?? "").toLowerCase();
+  const starting = statusText === "starting";
+  const running = !starting && Boolean(overview.running ?? service.running ?? statusText === "running");
   const version = String(overview.version || service.version || "-");
   const cpu = overview.cpu ?? service.cpu ?? service.cpu_percent;
   const memory = overview.memory ?? service.memory ?? service.memory_bytes;
@@ -78,6 +80,7 @@ export default function MihomoPage() {
         description="代理服务管理与配置"
         version={version}
         running={running}
+        starting={starting}
         busy={busy}
         info={[
           { label: "版本", value: version },

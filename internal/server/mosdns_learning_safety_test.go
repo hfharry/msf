@@ -19,6 +19,7 @@ import (
 
 func startLearningLifecycleFixture(t *testing.T, a *App, marker string) {
 	t.Helper()
+	a.Services.startupProbe = nil // This fixture only handles signals.
 	quoted := "'" + strings.ReplaceAll(marker, "'", "'\\''") + "'"
 	_ = os.Remove(marker)
 	_ = os.Remove(marker + ".ready")

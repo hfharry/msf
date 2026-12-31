@@ -25,6 +25,8 @@ func supportedServiceName(name string) bool {
 
 func serviceState(status string) string {
 	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "starting":
+		return "STARTING"
 	case "running":
 		return "RUNNING"
 	case "error", "unknown":

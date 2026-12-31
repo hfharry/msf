@@ -751,19 +751,26 @@ func printStatus(dataDir, serviceName string) error {
 	if err == nil {
 		defer app.Close()
 		for _, st := range app.Services.List() {
-			state := "stopped"
-			if st.Running {
-				state = fmt.Sprintf("running pid=%d", st.PID)
-			} else if !st.Installed {
-				state = "not-installed"
-			}
-			fmt.Printf("%s: %s\n", st.Name, state)
+			fmt.Printf("%s: %s\n", st.Name, formatCLIServiceState(st))
 		}
 	}
 	if !running && !strings.Contains(commandOutput("systemctl", "is-active", serviceName), "active") {
 		return errors.New("msf is not running")
 	}
 	return nil
+}
+
+func formatCLIServiceState(st server.ServiceStatus) string {
+	if st.Status == "starting" && st.PID > 0 {
+		return fmt.Sprintf("starting pid=%d", st.PID)
+	}
+	if st.Running {
+		return fmt.Sprintf("running pid=%d", st.PID)
+	}
+	if !st.Installed {
+		return "not-installed"
+	}
+	return "stopped"
 }
 
 func startRuntime(dataDir, host string, port int, serviceName string) error {

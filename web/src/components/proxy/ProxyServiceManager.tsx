@@ -39,7 +39,10 @@ export function ProxyServiceManager() {
   const mihomo = useApiPath<any>("/api/v1/mihomo/status", [], 3000);
   const singbox = useApiPath<any>("/api/v1/singbox/status", [], 5000);
   const current = engine === "mihomo" ? normalizeStatus(mihomo.data) : normalizeStatus(singbox.data);
-  const running = Boolean(current.running || current.status === "running");
+  const currentStatus = String(current.status ?? "").toLowerCase();
+  const starting = currentStatus === "starting";
+  const running = !starting && Boolean(current.running || currentStatus === "running");
+  const active = running || starting;
   const installed = current.installed !== false;
 
   const showToast = (message: string) => {
@@ -87,7 +90,9 @@ export function ProxyServiceManager() {
           { key: "mihomo" as Engine, label: "Mihomo", data: normalizeStatus(mihomo.data), icon: Zap },
           { key: "singbox" as Engine, label: "Sing-Box", data: normalizeStatus(singbox.data), icon: TriangleAlert },
         ].map(({ key, label, data, icon: Icon }) => {
-          const isRunning = Boolean(data.running || data.status === "running");
+          const itemStatus = String(data.status ?? "").toLowerCase();
+          const isStarting = itemStatus === "starting";
+          const isRunning = !isStarting && Boolean(data.running || itemStatus === "running");
           const isInstalled = data.installed !== false;
           return (
             <button
@@ -102,10 +107,10 @@ export function ProxyServiceManager() {
                 <div className="flex items-center gap-2">
                   <Icon className="h-4 w-4 text-primary" />
                   <h3 className="text-base font-bold">{label}</h3>
-                  <div className={(isRunning ? "bg-primary animate-pulse" : "bg-gray-400") + " h-2 w-2 rounded-full"} />
+                  <div className={(isStarting ? "bg-amber-500 animate-pulse" : isRunning ? "bg-primary animate-pulse" : "bg-gray-400") + " h-2 w-2 rounded-full"} />
                 </div>
-                <div className={(isRunning ? "bg-green-600 dark:bg-green-500" : isInstalled ? "bg-gray-500" : "bg-secondary text-secondary-foreground") + " inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold border-transparent text-white"}>
-                  {isRunning ? "运行中" : isInstalled ? "已停止" : "未安装"}
+                <div className={(isStarting ? "bg-amber-500 text-white" : isRunning ? "bg-green-600 dark:bg-green-500 text-white" : isInstalled ? "bg-gray-500 text-white" : "bg-secondary text-secondary-foreground") + " inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold border-transparent"}>
+                  {isStarting ? "启动中" : isRunning ? "运行中" : isInstalled ? "已停止" : "未安装"}
                 </div>
               </div>
               <div className="text-xs text-muted-foreground">{data.version || data.message || "等待状态刷新"}</div>
@@ -120,8 +125,8 @@ export function ProxyServiceManager() {
             <div className="flex-1 min-w-[200px] space-y-3">
               <div className="flex items-center gap-3">
                 <h3 className="text-lg font-semibold text-foreground">服务控制</h3>
-                <div className={(running ? "bg-green-600 dark:bg-green-500" : "bg-gray-500") + " inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold border-transparent text-white"}>
-                  {running ? "运行中" : "已停止"}
+                <div className={(starting ? "bg-amber-500" : running ? "bg-green-600 dark:bg-green-500" : "bg-gray-500") + " inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold border-transparent text-white"}>
+                  {starting ? "启动中" : running ? "运行中" : "已停止"}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
@@ -142,12 +147,12 @@ export function ProxyServiceManager() {
                 重启
               </button>
               <button
-                onClick={() => void runAction(running ? "stop" : "start")}
+                onClick={() => void runAction(active ? "stop" : "start")}
                 disabled={!!busy || !installed}
-                className={(running ? "bg-destructive hover:bg-destructive/90" : "bg-green-600 hover:bg-green-700") + " inline-flex items-center justify-center text-sm font-medium h-9 rounded-[8px] px-3 shadow-sm hover:shadow transition-shadow text-white disabled:opacity-50"}
+                className={(active ? "bg-destructive hover:bg-destructive/90" : "bg-green-600 hover:bg-green-700") + " inline-flex items-center justify-center text-sm font-medium h-9 rounded-[8px] px-3 shadow-sm hover:shadow transition-shadow text-white disabled:opacity-50"}
               >
-                {running ? <Square className="h-4 w-4 mr-1.5" /> : <Play className="h-4 w-4 mr-1.5" />}
-                {running ? "停止" : "启动"}
+                {active ? <Square className="h-4 w-4 mr-1.5" /> : <Play className="h-4 w-4 mr-1.5" />}
+                {active ? "停止" : "启动"}
               </button>
             </div>
           </div>

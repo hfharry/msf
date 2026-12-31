@@ -68,8 +68,13 @@ function formatUptime(seconds?: number) {
   return `${minutes} 分钟`;
 }
 
+function serviceStarting(service?: ServiceInfo) {
+  return String(service?.status || "").toLowerCase() === "starting";
+}
+
 function serviceRunning(service?: ServiceInfo) {
   const status = String(service?.status || "").toLowerCase();
+  if (status === "starting") return false;
   return service?.running === true || ["running", "active", "ok"].includes(status);
 }
 
@@ -190,7 +195,9 @@ export default function ServiceConfigPage() {
     }
   };
 
+  const starting = serviceStarting(service);
   const running = serviceRunning(service);
+  const active = running || starting;
   const currentFileName = displayPath(selectedPath).split("/").pop() || "config.yaml";
 
   return (
@@ -203,10 +210,10 @@ export default function ServiceConfigPage() {
           status={(
             <span className={cn(
               "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium",
-              running ? "bg-green-500/10 text-green-600 dark:text-green-400" : "bg-muted text-muted-foreground",
+              starting ? "bg-amber-500/12 text-amber-700 dark:text-amber-300" : running ? "bg-green-500/10 text-green-600 dark:text-green-400" : "bg-muted text-muted-foreground",
             )}>
-              <span className={cn("h-1.5 w-1.5 rounded-full", running ? "bg-green-500 animate-pulse" : "bg-muted-foreground")} />
-              {running ? "运行中" : "已停止"}
+              <span className={cn("h-1.5 w-1.5 rounded-full", starting ? "bg-amber-500 animate-pulse" : running ? "bg-green-500 animate-pulse" : "bg-muted-foreground")} />
+              {starting ? "启动中" : running ? "运行中" : "已停止"}
             </span>
           )}
           actions={(
@@ -222,12 +229,12 @@ export default function ServiceConfigPage() {
               </button>
               <button
                 type="button"
-                onClick={() => void runServiceAction(running ? "stop" : "start")}
+                onClick={() => void runServiceAction(active ? "stop" : "start")}
                 disabled={serviceBusy}
                 className="flex h-8 items-center gap-1.5 rounded-lg bg-destructive/10 px-2.5 text-xs font-medium text-destructive transition-colors hover:bg-destructive/20 disabled:opacity-50"
               >
-                {running ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                {running ? "停止" : "启动"}
+                {active ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                {active ? "停止" : "启动"}
               </button>
             </>
           )}

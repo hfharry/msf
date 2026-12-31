@@ -32,6 +32,7 @@ interface ServiceManagementPageProps {
   description: string;
   version: string;
   running: boolean;
+  starting?: boolean;
   busy: string;
   info: Array<{ label: string; value: string }>;
   stats: ManagementStat[];
@@ -70,12 +71,14 @@ export function ServiceManagementPage({
   description,
   version,
   running,
+  starting = false,
   busy,
   info,
   stats,
   modules,
   onAction,
 }: ServiceManagementPageProps) {
+  const active = running || starting;
   return (
     <div className="space-y-5 md:space-y-6">
       <WorkbenchHeader
@@ -85,9 +88,9 @@ export function ServiceManagementPage({
         status={(
           <>
             <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-primary ring-1 ring-inset ring-primary/20">{version}</span>
-            <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-semibold", running ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground")}>
-              <span className={cn("h-1.5 w-1.5 rounded-full", running ? "bg-emerald-500" : "bg-muted-foreground/55")} />
-                {running ? "运行中" : "已停止"}
+            <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-semibold", starting ? "bg-amber-500/12 text-amber-700 dark:text-amber-300" : running ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground")}>
+              <span className={cn("h-1.5 w-1.5 rounded-full", starting ? "bg-amber-500 animate-pulse" : running ? "bg-emerald-500" : "bg-muted-foreground/55")} />
+              {starting ? "启动中" : running ? "运行中" : "已停止"}
             </span>
           </>
         )}
@@ -97,9 +100,9 @@ export function ServiceManagementPage({
               <RefreshCw className={cn("h-4 w-4", busy === "restart" && "animate-spin")} />
               重启
             </GlassButton>
-            <GlassButton type="button" variant={running ? "danger" : "primary"} onClick={() => onAction(running ? "stop" : "start")} disabled={!!busy} className="h-9 px-3 text-xs">
-              {running ? <CircleStop className="h-4 w-4" /> : <Server className="h-4 w-4" />}
-              {running ? "停止" : "启动"}
+            <GlassButton type="button" variant={active ? "danger" : "primary"} onClick={() => onAction(active ? "stop" : "start")} disabled={!!busy} className="h-9 px-3 text-xs">
+              {active ? <CircleStop className="h-4 w-4" /> : <Server className="h-4 w-4" />}
+              {active ? "停止" : "启动"}
             </GlassButton>
           </>
         )}

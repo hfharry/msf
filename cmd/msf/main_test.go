@@ -572,3 +572,21 @@ func TestCloudflareRedirectUsesDiscoveredDataDir(t *testing.T) {
 		t.Fatalf("discovered data dir failed: %v", err)
 	}
 }
+
+func TestFormatCLIServiceState(t *testing.T) {
+	cases := []struct {
+		name string
+		st   server.ServiceStatus
+		want string
+	}{
+		{"starting", server.ServiceStatus{Installed: true, Status: "starting", PID: 123}, "starting pid=123"},
+		{"running", server.ServiceStatus{Installed: true, Running: true, Status: "running", PID: 456}, "running pid=456"},
+		{"not-installed", server.ServiceStatus{Installed: false, Status: "stopped"}, "not-installed"},
+		{"stopped", server.ServiceStatus{Installed: true, Status: "stopped"}, "stopped"},
+	}
+	for _, tc := range cases {
+		if got := formatCLIServiceState(tc.st); got != tc.want {
+			t.Errorf("%s: formatCLIServiceState(%+v) = %q, want %q", tc.name, tc.st, got, tc.want)
+		}
+	}
+}

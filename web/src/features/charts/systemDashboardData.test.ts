@@ -68,7 +68,21 @@ describe("system dashboard shared data", () => {
       key: "mosdns",
       configured: true,
       running: true,
+      starting: false,
       memoryLabel: "128 MB",
+    });
+    expect(normalizeDashboardService({ name: "mihomo", status: "starting", running: false, pid: 321 })).toMatchObject({
+      key: "mihomo",
+      configured: true,
+      running: false,
+      starting: true,
+      pid: 321,
+    });
+    expect(normalizeDashboardService({ name: "mihomo", state: "STARTING" })).toMatchObject({
+      key: "mihomo",
+      configured: true,
+      running: false,
+      starting: true,
     });
   });
 
