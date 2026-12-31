@@ -96,6 +96,11 @@ type App struct {
 	bgCtx                   context.Context
 	bgCancel                context.CancelFunc
 	bgWG                    sync.WaitGroup
+	controlMu               sync.Mutex
+	controlServer           *http.Server
+	controlListener         net.Listener
+	controlSockPath         string
+	controlTempDir          string
 }
 
 type assistantCancelEntry struct {
@@ -205,6 +210,7 @@ func (a *App) SignalShutdown() {
 
 func (a *App) Close() {
 	a.SignalShutdown()
+	a.closeLocalControlSocket()
 	a.bgWG.Wait()
 	if a.DB != nil {
 		_ = a.DB.Close()

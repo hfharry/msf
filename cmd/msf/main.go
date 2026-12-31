@@ -367,6 +367,9 @@ func serve(dataDir, host string, port int) error {
 		return err
 	}
 	defer app.Close()
+	if err := app.StartLocalControlSocket(); err != nil {
+		log.Printf("warning: failed to start local control socket: %v", err)
+	}
 	resetCtx, resetCancel := context.WithTimeout(context.Background(), 90*time.Second)
 	resetCompleted, resetErr := app.CompletePendingFactoryReset(resetCtx)
 	resetCancel()

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/scoltzero/msf/internal/cloudflareredirect"
 	"gopkg.in/yaml.v3"
 )
 
@@ -238,6 +239,11 @@ func (a *App) writeGeneratedConfigs(cfg SetupConfig) error {
 	}
 	if a.mihomoConfigMode() == "custom" {
 		if err := a.syncMihomoProxyProvidersFromSetupConfig(cfg, "system"); err != nil {
+			return err
+		}
+	}
+	if cfg.MosDNSEnabled {
+		if err := cloudflareredirect.ReconcileInjectionIfEnabled(a.DataDir); err != nil {
 			return err
 		}
 	}

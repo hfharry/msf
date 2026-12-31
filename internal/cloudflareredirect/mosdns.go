@@ -2,8 +2,12 @@ package cloudflareredirect
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -195,6 +199,29 @@ func writeSubConfig(dataDir string) error {
 	return os.WriteFile(path, []byte(content), 0o644)
 }
 
+func ReconcileInjectionIfEnabled(dataDir string) error {
+	cfg, err := LoadConfig(dataDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !cfg.Enabled {
+		return nil
+	}
+	st, err := LoadState(dataDir)
+	if err != nil || !st.Injected {
+		return nil
+	}
+	if _, err := os.Stat(SubConfigPath(dataDir)); errors.Is(err, os.ErrNotExist) {
+		if err := writeSubConfig(dataDir); err != nil {
+			return err
+		}
+	}
+	return injectMosDNSConfig(dataDir)
+}
+
 func injectMosDNSConfig(dataDir string) error {
 	path := MosDNSConfigPath(dataDir)
 	b, err := os.ReadFile(path)
@@ -292,6 +319,9 @@ func leadingWhitespace(s string) string {
 }
 
 func RestartMosDNSIfRunning(ctx context.Context, dataDir string) (bool, error) {
+	if handled, restarted, err := restartMosDNSViaLocalControl(ctx, dataDir); handled {
+		return restarted, err
+	}
 	pidFile := filepath.Join(dataDir, "data/mosdns.pid")
 	pid := readPID(pidFile)
 	if pid <= 0 || !processAlive(pid) {
@@ -379,4 +409,58 @@ func firstExisting(paths ...string) string {
 		}
 	}
 	return paths[0]
+}
+
+func localControlSocketPath(dataDir string) string {
+	addrFile := filepath.Join(dataDir, "data", "msf-control.addr")
+	if raw, err := os.ReadFile(addrFile); err == nil {
+		if sock := strings.TrimSpace(string(raw)); sock != "" {
+			return sock
+		}
+	}
+	return filepath.Join(dataDir, "data", "msf-control.sock")
+}
+
+func restartMosDNSViaLocalControl(ctx context.Context, dataDir string) (handled bool, restarted bool, err error) {
+	sockPath := localControlSocketPath(dataDir)
+	if sockPath == "" {
+		return false, false, nil
+	}
+	if _, statErr := os.Stat(sockPath); statErr != nil {
+		return false, false, nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	transport := &http.Transport{
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "unix", sockPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{Transport: transport, Timeout: 15 * time.Second}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://unix/control/v1/mosdns/restart", nil)
+	if err != nil {
+		return false, false, nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		// Control socket stale or server not listening; fall back to standalone restart.
+		return false, false, nil
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return true, false, fmt.Errorf("local control socket mosdns restart failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var payload struct {
+		Restarted bool `json:"restarted"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return true, false, fmt.Errorf("decode local control restart response: %w", err)
+	}
+	return true, payload.Restarted, nil
 }

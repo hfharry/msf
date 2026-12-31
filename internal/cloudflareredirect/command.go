@@ -160,6 +160,11 @@ func refreshOnce(ctx context.Context, dataDir string, cfg Config) error {
 }
 
 func RunDaemon(ctx context.Context, dataDir string) error {
+	releaseLock, err := acquireDaemonLock(dataDir)
+	if err != nil {
+		return err
+	}
+	defer releaseLock()
 	if err := os.MkdirAll(filepath.Dir(PIDPath(dataDir)), 0o755); err != nil {
 		return err
 	}
