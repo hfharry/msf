@@ -1037,8 +1037,7 @@ func confirmRemoveDataDir(dataDir string) (bool, error) {
 }
 
 func defaultInputIsTerminal() bool {
-	info, err := os.Stdin.Stat()
-	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
+	return term.IsTerminal(int(os.Stdin.Fd()))
 }
 
 func stopOwnedRuntimeProcesses(dataDir string, timeout time.Duration) error {

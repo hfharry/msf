@@ -87,8 +87,9 @@ cleanup_install_tmp() {
 trap cleanup_install_tmp EXIT HUP INT TERM
 install -m 0755 "$BIN_SRC" "$BIN_TMP"
 "$BIN_TMP" version >/dev/null
+# Keep the installed executable available if the candidate cannot migrate.
+"$BIN_TMP" migrate --config "$DATA_DIR"
 mv -f "$BIN_TMP" "$BIN_DEST"
-"$BIN_DEST" migrate --config "$DATA_DIR"
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   cat > "$SERVICE_PATH" <<EOF
