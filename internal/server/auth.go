@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +14,19 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 )
+
+const (
+	msfSessionCookieName = "msf_session"
+	loginMaxFailures     = 5
+	loginFailureWindow   = 5 * time.Minute
+	loginBlockDuration   = 60 * time.Second
+)
+
+type loginAttemptState struct {
+	failures     int
+	windowStart  time.Time
+	blockedUntil time.Time
+}
 
 type userContextKey struct{}
 type authIdentityContextKey struct{}
@@ -51,7 +65,7 @@ func currentIdentity(r *http.Request) *AuthIdentity {
 
 func (a *App) authenticateRequest(r *http.Request) (*AuthIdentity, error) {
 	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+	if !strings.HasPrefix(auth, "Bearer ") && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		if token := r.URL.Query().Get("token"); token != "" {
 			auth = "Bearer " + token
 		}
@@ -128,6 +142,80 @@ func tokenHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func (a *App) isUIRequestAuthenticated(r *http.Request) bool {
+	if _, err := a.authenticateRequest(r); err == nil {
+		return true
+	}
+	if cookie, err := r.Cookie(msfSessionCookieName); err == nil && cookie.Value != "" {
+		if _, err := a.authenticateJWT(cookie.Value); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     msfSessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r != nil && r.TLS != nil,
+		MaxAge:   maxAge,
+	})
+}
+
+func loginClientKey(r *http.Request, username string) string {
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host + "\x00" + strings.ToLower(strings.TrimSpace(username))
+}
+
+func (a *App) checkLoginRateLimit(key string, now time.Time) bool {
+	a.loginAttemptsMu.Lock()
+	defer a.loginAttemptsMu.Unlock()
+	if a.loginAttempts == nil {
+		return false
+	}
+	st := a.loginAttempts[key]
+	if st == nil {
+		return false
+	}
+	if now.Before(st.blockedUntil) {
+		return true
+	}
+	if now.Sub(st.windowStart) > loginFailureWindow {
+		delete(a.loginAttempts, key)
+	}
+	return false
+}
+
+func (a *App) recordLoginFailure(key string, now time.Time) {
+	a.loginAttemptsMu.Lock()
+	defer a.loginAttemptsMu.Unlock()
+	if a.loginAttempts == nil {
+		a.loginAttempts = make(map[string]*loginAttemptState)
+	}
+	st := a.loginAttempts[key]
+	if st == nil || now.Sub(st.windowStart) > loginFailureWindow {
+		st = &loginAttemptState{windowStart: now}
+		a.loginAttempts[key] = st
+	}
+	st.failures++
+	if st.failures >= loginMaxFailures {
+		st.blockedUntil = now.Add(loginBlockDuration)
+	}
+}
+
+func (a *App) clearLoginFailures(key string) {
+	a.loginAttemptsMu.Lock()
+	defer a.loginAttemptsMu.Unlock()
+	delete(a.loginAttempts, key)
+}
+
 func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
@@ -137,28 +225,57 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	now := time.Now()
+	limitKey := loginClientKey(r, req.Username)
+	if a.checkLoginRateLimit(limitKey, now) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "登录失败次数过多，请稍后再试")
+		return
+	}
 	u, hash, err := a.findUserByUsername(req.Username)
 	if err != nil || !u.IsActive {
+		a.recordLoginFailure(limitKey, now)
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "用户名或密码错误")
 		return
 	}
 	if !passwordMatches(hash, req.Password) {
+		a.recordLoginFailure(limitKey, now)
+		_, _ = a.DB.Exec(`update users set failed_attempts=coalesce(failed_attempts,0)+1, locked_until=case when coalesce(failed_attempts,0)+1>=? then ? else locked_until end where id=?`, loginMaxFailures, now.Add(loginBlockDuration), u.ID)
+		a.audit(u, "login", "auth", "invalid_credentials", false, "invalid password")
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "用户名或密码错误")
 		return
 	}
+	a.clearLoginFailures(limitKey)
 	token, err := a.makeToken(u, 24*time.Hour)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "token_error", err.Error())
 		return
 	}
 	refresh := randomHex(32)
-	_, _ = a.DB.Exec(`insert into refresh_tokens(user_id,token_hash,auth_version,expires_at,created_at) values(?,?,?,?,?)`, u.ID, tokenHash(refresh), u.AuthVersion, time.Now().Add(30*24*time.Hour), time.Now())
-	_, _ = a.DB.Exec(`update users set last_login=?, failed_attempts=0 where id=?`, time.Now(), u.ID)
+	_, _ = a.DB.Exec(`insert into refresh_tokens(user_id,token_hash,auth_version,expires_at,created_at) values(?,?,?,?,?)`, u.ID, tokenHash(refresh), u.AuthVersion, now.Add(30*24*time.Hour), now)
+	_, _ = a.DB.Exec(`update users set last_login=?, failed_attempts=0, locked_until=null where id=?`, now, u.ID)
 	a.audit(u, "login", "auth", "", true, "")
+	setSessionCookie(w, r, token, 24*3600)
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "refresh_token": refresh, "user": u, "success": true})
 }
 
 func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RefreshToken string `json:"refresh_token"`
+		Refresh      string `json:"refresh"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
+	}
+	refresh := strings.TrimSpace(req.RefreshToken)
+	if refresh == "" {
+		refresh = strings.TrimSpace(req.Refresh)
+	}
+	if refresh != "" {
+		_, _ = a.DB.Exec(`update refresh_tokens set revoked=true where token_hash=?`, tokenHash(refresh))
+	} else if u := currentUser(r); u != nil {
+		_, _ = a.DB.Exec(`update refresh_tokens set revoked=true where user_id=? and revoked=false`, u.ID)
+	}
+	setSessionCookie(w, r, "", -1)
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
@@ -207,6 +324,7 @@ func (a *App) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "token_error", err.Error())
 		return
 	}
+	setSessionCookie(w, r, token, 24*3600)
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": u, "success": true})
 }
 

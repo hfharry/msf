@@ -155,8 +155,10 @@ func (a *App) zashboardSetupURL(r *http.Request) string {
 func (a *App) zashboardSetupQuery(r *http.Request) string {
 	host := requestHostName(r)
 	q := "hostname=" + urlQueryEscape(host) + "&port=9090&disableUpgradeCore=1"
-	if secret := a.mihomoSecret(); secret != "" {
-		q += "&secret=" + urlQueryEscape(secret)
+	if a.isUIRequestAuthenticated(r) {
+		if secret := a.mihomoSecret(); secret != "" {
+			q += "&secret=" + urlQueryEscape(secret)
+		}
 	}
 	return q
 }
@@ -183,9 +185,11 @@ func serveJavaScript(w http.ResponseWriter, body string) {
 }
 
 func (a *App) zashboardAutoBackendScript(r *http.Request) string {
-	secret := a.mihomoSecret()
-	if secret != "" {
-		secret = urlQueryEscape(secret)
+	secret := ""
+	if a.isUIRequestAuthenticated(r) {
+		if s := a.mihomoSecret(); s != "" {
+			secret = urlQueryEscape(s)
+		}
 	}
 	return strings.ReplaceAll(strings.ReplaceAll(zashboardAutoBackendScriptTemplate, "__MSF_HOST__", urlQueryEscape(requestHostName(r))), "__MSF_SECRET__", secret)
 }
@@ -247,6 +251,26 @@ const zashboardAutoBackendScriptTemplate = `<script id="msf-zashboard-auto-backe
     }
     localStorage.setItem(listKey, JSON.stringify(list))
     localStorage.setItem(activeKey, id)
+    if (!presetSecret) {
+      var msfToken = localStorage.getItem("msf_token") || ""
+      if (msfToken && typeof fetch === "function") {
+        fetch("/api/v1/mihomo/config", { headers: { Authorization: "Bearer " + msfToken } })
+          .then(function (resp) { return resp.ok ? resp.json() : null })
+          .then(function (data) {
+            var fetched = data && typeof data.controller_secret === "string" ? data.controller_secret : ""
+            if (!fetched) return
+            var currentRaw = localStorage.getItem(listKey)
+            var currentList = currentRaw ? JSON.parse(currentRaw) : []
+            if (!Array.isArray(currentList)) return
+            var item = currentList.find(function (it) { return it && it.uuid === id })
+            if (item && !item.password) {
+              item.password = fetched
+              localStorage.setItem(listKey, JSON.stringify(currentList))
+            }
+          })
+          .catch(function () {})
+      }
+    }
   } catch (err) {
     console.warn("msf zashboard backend preset failed", err)
   }

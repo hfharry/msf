@@ -143,11 +143,18 @@ func (a *App) installComponent(component string, emit func(DownloadEvent)) error
 	}
 	url := asset.URL
 	emit(DownloadEvent{Status: "running", Progress: 5, Message: "downloading " + url})
-	tmp := filepath.Join(a.DataDir, "data", component+".download")
-	_ = os.Remove(tmp)
+	if err := os.MkdirAll(filepath.Join(a.DataDir, "data"), 0o755); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(filepath.Join(a.DataDir, "data"), component+".download-*")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmp)
 	verifiedDigest, err := a.downloadVerifiedFile(url, asset.Digest, tmp, emit)
 	if err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
 	verifiedEvent := DownloadEvent{

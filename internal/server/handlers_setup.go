@@ -27,6 +27,8 @@ var setupApplyProxyNetworkState = func(a *App, ctx context.Context, cfg SetupCon
 	return err
 }
 
+const setupActivatedSettingKey = "setup.activated"
+
 func (a *App) handleSetupCheck(w http.ResponseWriter, r *http.Request) {
 	initialized := a.IsInitialized()
 	missing := []string{}
@@ -34,19 +36,24 @@ func (a *App) handleSetupCheck(w http.ResponseWriter, r *http.Request) {
 	if initialized {
 		if cfg, ok := a.latestSetupConfig(); ok {
 			cfg.defaults()
-			a.applyMihomoProviderFieldsFromEffectiveConfig(&cfg)
 			missing = a.setupMissingComponentsForConfig(cfg)
-			existing = setupConfigPayload(cfg, true)
+			if identity, err := a.authenticateRequest(r); err == nil && identity != nil && identity.User != nil && identity.User.Role == "admin" {
+				a.applyMihomoProviderFieldsFromEffectiveConfig(&cfg)
+				existing = setupConfigPayload(cfg, true)
+			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"success":            true,
 		"is_initialized":     initialized,
 		"needs_recovery":     initialized && len(missing) > 0,
 		"needs_download":     len(missing) > 0,
 		"download_component": missing,
-		"existing_config":    existing,
-	})
+	}
+	if existing != nil {
+		payload["existing_config"] = existing
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (a *App) handleSetupSystemInfo(w http.ResponseWriter, r *http.Request) {
@@ -470,6 +477,7 @@ func (a *App) handleSetupInitialize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.SetConfiguredRuntimeDesired(cfg)
+	a.setSetting(setupActivatedSettingKey, "false")
 	if err := a.validateProxyModeRuntimeState(cfg); err != nil {
 		_, _ = a.DB.Exec(`delete from system_setups where id=?`, setupID)
 		a.Services.setDesired("mihomo", false)
@@ -790,6 +798,20 @@ func isDarwinVirtualSetupInterface(name string) bool {
 }
 
 func (a *App) handleSetupActivate(w http.ResponseWriter, r *http.Request) {
+	if a.IsInitialized() && a.setting(setupActivatedSettingKey, "") == "true" {
+		missing := []string{}
+		if cfg, ok := a.latestSetupConfig(); ok {
+			cfg.defaults()
+			missing = a.setupMissingComponentsForConfig(cfg)
+		}
+		if len(missing) == 0 {
+			identity, err := a.authenticateRequest(r)
+			if err != nil || identity == nil || identity.User == nil || identity.User.Role != "admin" {
+				writeError(w, http.StatusUnauthorized, "unauthorized", "请提供认证令牌")
+				return
+			}
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	report := a.RestoreConfiguredRuntime(ctx)
@@ -807,6 +829,7 @@ func (a *App) handleSetupActivate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	a.setSetting(setupActivatedSettingKey, "true")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success":            true,
 		"port_changed":       false,
@@ -980,6 +1003,14 @@ func (a *App) handleSetupResetStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (a *App) handleSetupDownload(w http.ResponseWriter, r *http.Request) {
 	component := normalizeComponent(r.PathValue("component"))
+	skipIfExists := isTruthy(r.URL.Query().Get("skip_if_exists"))
+	if !skipIfExists && a.IsInitialized() && a.setupComponentInstalled(component) {
+		identity, err := a.authenticateRequest(r)
+		if err != nil || identity == nil || identity.User == nil || identity.User.Role != "admin" {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "请提供认证令牌")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -993,7 +1024,7 @@ func (a *App) handleSetupDownload(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
-	if isTruthy(r.URL.Query().Get("skip_if_exists")) {
+	if skipIfExists {
 		if a.setupComponentInstalled(component) {
 			emit(DownloadEvent{Status: "skipped", Progress: 100, Message: component + " already installed"})
 			return
