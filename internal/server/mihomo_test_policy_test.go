@@ -374,6 +374,7 @@ func TestGeneratedGroupTestURLOnlyEndpointPreservesStructureAndRegeneration(t *t
 
 func TestMihomoURLPolicyRestartFailureRestoresSettingsAndRuntime(t *testing.T) {
 	app := newTestApp(t)
+	app.Services.startupProbe = nil // Fixture does not bind the managed config ports.
 	if err := app.writeTextFileDirect(mihomoActiveConfigRelPath, issue22Providers); err != nil {
 		t.Fatal(err)
 	}

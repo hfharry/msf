@@ -17,6 +17,7 @@ import (
 func TestNetworkRuntimeLifecycle(t *testing.T) {
 	t.Setenv("MSF_RUNTIME", "native")
 	app := newTestApp(t)
+	app.Services.startupProbe = nil // Fixture does not bind the managed config ports.
 	cfg := SetupConfig{
 		Username:          "root",
 		SelectedInterface: "en0",

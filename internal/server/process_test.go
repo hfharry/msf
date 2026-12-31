@@ -59,6 +59,7 @@ func TestProcessZombieCrossHandlesSpacesAndParenthesesInComm(t *testing.T) {
 
 func TestServiceManagerShutdownBlocksNewChildren(t *testing.T) {
 	app := newTestApp(t)
+	app.Services.startupProbe = nil // Fixture does not bind the managed config ports.
 	installTestMihomoBinary(t, app, "trap 'exit 0' TERM\nwhile :; do sleep 1; done\n")
 	if _, err := app.Services.Start(context.Background(), "mihomo"); err != nil {
 		t.Fatal(err)

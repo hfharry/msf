@@ -18,6 +18,7 @@ import (
 
 func startLearningLifecycleFixture(t *testing.T, a *App, marker string) {
 	t.Helper()
+	a.Services.startupProbe = nil // This fixture only handles signals.
 	quoted := "'" + strings.ReplaceAll(marker, "'", "'\\''") + "'"
 	installTestMosDNSBinary(t, a, "marker="+quoted+"\ntrap 'touch \"$marker\"; sleep 0.5; exit 0' TERM\nwhile :; do sleep 0.1; done\n")
 	if _, err := a.Services.Start(context.Background(), "mosdns"); err != nil {

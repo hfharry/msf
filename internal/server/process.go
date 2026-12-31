@@ -19,9 +19,10 @@ import (
 )
 
 type ServiceManager struct {
-	app   *App
-	mu    sync.Mutex
-	procs map[string]*exec.Cmd
+	startupProbe func(string, string) *startupProbe
+	app          *App
+	mu           sync.Mutex
+	procs        map[string]*exec.Cmd
 	// Each pending timer belongs to a single service and is invalidated by a stop.
 	restartTimers map[string]*time.Timer
 	lastBackoff   map[string]time.Duration
@@ -64,6 +65,7 @@ type ServiceStatus struct {
 
 func NewServiceManager(app *App) *ServiceManager {
 	return &ServiceManager{
+		startupProbe:   configuredStartupProbe,
 		app:            app,
 		procs:          map[string]*exec.Cmd{},
 		restartTimers:  map[string]*time.Timer{},
@@ -124,6 +126,11 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 		return sm.Status(name), err
 	}
 	if st := sm.Status(name); st.Running {
+		if sm.startupProbe != nil {
+			if probe := sm.startupProbe(name, spec.Config); probe != nil && !probe.ready(st.PID) {
+				return st, fmt.Errorf("%s is running but not ready on %s", name, probe.target)
+			}
+		}
 		sm.setDesired(name, true)
 		sm.app.afterServiceStart(name)
 		return st, nil
@@ -206,21 +213,30 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 		}
 		sm.scheduleRestartLocked(name)
 	}()
-	timer := time.NewTimer(300 * time.Millisecond)
-	exitedDuringStartup := false
-	select {
-	case <-waitDone:
-		exitedDuringStartup = true
-		timer.Stop()
-	case <-timer.C:
+	var probe *startupProbe
+	if sm.startupProbe != nil {
+		probe = sm.startupProbe(name, spec.Config)
+	}
+	ready, startErr := waitForStartup(waitDone, cmd.Process.Pid, probe)
+	if startErr != nil {
+		// Kill only this launch. The existing waiter owns Wait and any retry.
+		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return sm.Status(name), errors.Join(startErr, err)
+		}
 		select {
 		case <-waitDone:
-			exitedDuringStartup = true
-		default:
+		case <-time.After(2 * time.Second):
+			return sm.Status(name), fmt.Errorf("%w; child did not exit", startErr)
 		}
 	}
+	if !ready {
+		removePIDFileIfMatches(spec.PIDFile, cmd.Process.Pid)
+	}
 	st := sm.Status(name)
-	if !exitedDuringStartup && st.Running {
+	if startErr != nil {
+		return st, fmt.Errorf("%s: %w", name, startErr)
+	}
+	if ready && st.Running && st.PID == cmd.Process.Pid {
 		sm.setDesired(name, true)
 		sm.app.afterServiceStart(name)
 		return st, nil

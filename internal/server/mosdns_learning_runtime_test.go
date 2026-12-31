@@ -234,6 +234,7 @@ func TestMosDNSLearningReplacementSurvivesCoreRestart(t *testing.T) {
 		t.Skip("set MSF_TEST_MOSDNS for writer/restart regression")
 	}
 	a := newTestApp(t)
+	a.Services.startupProbe = nil // Fixture does not bind the managed config ports.
 	dir := filepath.Join(a.DataDir, "configs/mosdns/gen")
 	plugins := []map[string]any{}
 	for _, tag := range []string{"realip", "fakeip"} {
