@@ -29,9 +29,9 @@ func TestDaemonInstallerRecovery(t *testing.T) {
 		"/bin/launchctl", "./launchctl", "/bin/sleep", "/usr/bin/true",
 		"/usr/bin/codesign", "/usr/bin/true", "/usr/bin/xattr", "/usr/bin/false",
 		"/usr/bin/plutil", "/usr/bin/true", "/usr/bin/log show", "/usr/bin/true",
-		"/usr/sbin/lsof", "/usr/bin/true",
+		"/usr/sbin/lsof", "./lsof",
 	).Replace(string(src))
-	for _, fault := range []string{"bootstrap", "busy", "pair", "first"} {
+	for _, fault := range []string{"bootstrap", "busy", "pair", "first", "no-listener"} {
 		t.Run(fault, func(t *testing.T) {
 			dir := t.TempDir()
 			write := func(name, body string) {
@@ -50,9 +50,22 @@ case "$1" in
  print) test -f loaded ;;
  bootout) test ! -f busy && rm -f loaded ;;
  bootstrap) if test -f reject; then mv reject attempted; exit 1; fi; touch loaded ;;
- enable|kickstart) test -f loaded ;;
+ enable) test -f loaded ;;
+ kickstart) test -f loaded || exit 1; echo 4711 ;;
  *) exit 1 ;;
 esac
+`)
+			write("lsof", `#!/bin/sh
+# Only the previous helper can open its listener in the failed upgrade case.
+case " $* " in
+ *" -a -p 4711 -iTCP@127.0.0.1:7777 -sTCP:LISTEN "*) ;;
+ *) exit 1 ;;
+esac
+if test -f no-listener && test "$(cat Library/LaunchDaemons/*.plist)" = new; then
+  touch checked
+  exit 1
+fi
+echo 4711
 `)
 			write("app/Contents/Library/HelperTools/"+label, `#!/bin/sh
 touch paired
@@ -70,6 +83,8 @@ echo menu-bar-token:msf_local_fixture
 			case "busy":
 				write("busy", "")
 				action = "uninstall"
+			case "no-listener":
+				write("no-listener", "")
 			case "pair":
 				write("pair", "")
 			default:
@@ -91,7 +106,7 @@ echo menu-bar-token:msf_local_fixture
 					t.Errorf("did not restore %s", path)
 				}
 			}
-			for path, want := range map[string]bool{"paired": fault == "pair", "attempted": fault == "bootstrap" || fault == "first"} {
+			for path, want := range map[string]bool{"checked": fault == "no-listener", "paired": fault == "pair", "attempted": fault == "bootstrap" || fault == "first"} {
 				if _, err := os.Stat(filepath.Join(dir, path)); (err == nil) != want {
 					t.Errorf("unexpected marker %s", path)
 				}
