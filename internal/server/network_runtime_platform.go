@@ -49,8 +49,9 @@ func defaultApplyPlatformNetwork(ctx context.Context, a *App, cfg SetupConfig) e
 	if IsMacOSRuntime() {
 		return a.applyDarwinNetwork(ctx, cfg)
 	}
-	switch runtime.GOOS {
+	switch platformNetworkGOOS {
 	case "linux":
+		var applyErr error
 		if shouldRestoreNFT(cfg) {
 			// 升级部署不会重跑安装向导，这里在应用前重渲染 nft 文件，
 			// 让模板演进（如 CN UDP 直连集合）随二进制升级对存量安装生效。
@@ -61,13 +62,14 @@ func defaultApplyPlatformNetwork(ctx context.Context, a *App, cfg SetupConfig) e
 					_ = os.WriteFile(path, []byte(content), 0o644)
 				}
 			}
-			_, err := a.applyNFT(ctx)
-			return err
+			_, applyErr = a.applyNFT(ctx)
+		} else if platformNetworkEUID() == 0 {
+			_, applyErr = a.clearNFT(ctx)
 		}
-		if os.Geteuid() == 0 {
-			_, err := a.clearNFT(ctx)
-			return err
+		if applyErr != nil {
+			return applyErr
 		}
+		return a.applyLinuxSystemDNS(cfg)
 	}
 	return nil
 }
@@ -87,9 +89,16 @@ func defaultRestorePlatformNetwork(ctx context.Context, a *App, cfg SetupConfig)
 	}
 	switch platformNetworkGOOS {
 	case "linux":
+		var errs []error
 		if platformNetworkEUID() == 0 && (!IsDockerRuntime() || DockerCleanupNetworkOnExit()) && a.shouldCleanupDockerNetwork() {
-			return linuxClearNFTForShutdown(ctx, a)
+			if err := linuxClearNFTForShutdown(ctx, a); err != nil {
+				errs = append(errs, err)
+			}
 		}
+		if err := a.restoreLinuxSystemDNS(cfg); err != nil {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	}
 	return nil
 }

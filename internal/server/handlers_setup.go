@@ -237,6 +237,10 @@ func (a *App) handleSetupPutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "config_error", err.Error())
 		return
 	}
+	if err := a.applyNFTProxyPolicySwitches(cfg); err != nil {
+		writeError(w, http.StatusInternalServerError, "config_error", err.Error())
+		return
+	}
 	if err := a.ensureProxyModeConsistency(cfg, false); err != nil {
 		writeError(w, http.StatusConflict, "proxy_mode_mismatch", err.Error())
 		return
@@ -467,6 +471,10 @@ func (a *App) handleSetupInitialize(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "config_error", err.Error())
 		return
 	}
+	if err := a.applyNFTProxyPolicySwitches(cfg); err != nil {
+		writeError(w, http.StatusInternalServerError, "config_error", err.Error())
+		return
+	}
 	if err := a.validateGeneratedProxyModeFiles(cfg); err != nil {
 		writeError(w, http.StatusConflict, "proxy_mode_mismatch", err.Error())
 		return
@@ -577,7 +585,78 @@ func decodeSetupConfigRequestWithMeta(r *http.Request, cfg *SetupConfig) (setupC
 	cfg.GitHubSocks5Proxy = setupString(raw, "github_socks5_proxy", "githubSocks5Proxy")
 	cfg.GitHubAcceleratorEnabled = setupBool(raw, false, "github_accelerator_enabled", "githubAcceleratorEnabled")
 	cfg.GitHubAcceleratorURL = setupString(raw, "github_accelerator_url", "githubAcceleratorURL")
+	if value, ok := setupValue(raw, "domestic_upstreams", "domesticUpstreams"); ok {
+		choices, err := decodeDomesticUpstreamsValue(value)
+		if err != nil {
+			return meta, err
+		}
+		cfg.DomesticUpstreams = choices
+	}
 	return meta, nil
+}
+
+func decodeDomesticUpstreamsValue(value any) ([]SetupUpstreamChoice, error) {
+	items, ok := value.([]any)
+	if !ok {
+		return nil, nil
+	}
+	choices := make([]SetupUpstreamChoice, 0, len(items))
+	for _, raw := range items {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(fmt.Sprint(m["name"]))
+		if m["name"] == nil {
+			name = ""
+		}
+		proto := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["protocol"])))
+		if m["protocol"] == nil {
+			proto = ""
+		}
+		switch proto {
+		case "doh":
+			proto = "https"
+		case "dot":
+			proto = "tls"
+		case "gateway":
+			proto = "udp"
+		}
+		addr := strings.TrimSpace(fmt.Sprint(m["addr"]))
+		if m["addr"] == nil {
+			addr = ""
+		}
+		if addr == "" {
+			continue
+		}
+		choices = append(choices, SetupUpstreamChoice{
+			Name:     name,
+			Protocol: proto,
+			Addr:     addr,
+		})
+	}
+	return choices, nil
+}
+
+func (a *App) applyNFTProxyPolicySwitches(cfg SetupConfig) error {
+	if !cfg.MosDNSEnabled || strings.ToLower(strings.TrimSpace(cfg.LinuxProxyMode)) != "nft" {
+		return nil
+	}
+	policy := strings.ToLower(strings.TrimSpace(cfg.NFTProxyPolicy))
+	switch2 := policy == "direct_default"
+	switch12 := false
+	now := time.Now()
+	for key, enabled := range map[string]bool{"switch2": switch2, "switch12": switch12} {
+		val := "B"
+		if enabled {
+			val = "A"
+		}
+		if err := a.writeTextFileDirect("configs/mosdns/rule/"+key+".txt", val+"\n"); err != nil {
+			return err
+		}
+		_, _ = a.DB.Exec(`insert into mosdns_switch_states(switch_key,enabled,created_at,updated_at) values(?,?,?,?) on conflict(switch_key) do update set enabled=excluded.enabled,updated_at=excluded.updated_at`, key, enabled, now, now)
+	}
+	return nil
 }
 
 func setupValue(raw map[string]any, keys ...string) (any, bool) {
@@ -690,12 +769,22 @@ func defaultSetupInterface() string {
 			return name
 		}
 	}
+	if runtime.GOOS == "linux" {
+		if raw, err := os.ReadFile("/proc/net/route"); err == nil {
+			if name := parseLinuxDefaultRouteInterface(string(raw)); name != "" && !isLinuxVirtualSetupInterface(name) && setupInterfaceHasUsableIP(name) {
+				return name
+			}
+		}
+	}
 	ifaces, _ := net.Interfaces()
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		if IsMacOSRuntime() && isDarwinVirtualSetupInterface(iface.Name) {
+			continue
+		}
+		if runtime.GOOS == "linux" && isLinuxVirtualSetupInterface(iface.Name) {
 			continue
 		}
 		addrs, _ := iface.Addrs()
@@ -708,6 +797,29 @@ func defaultSetupInterface() string {
 		}
 	}
 	return ""
+}
+
+func parseLinuxDefaultRouteInterface(routeTable string) string {
+	for i, line := range strings.Split(routeTable, "\n") {
+		if i == 0 {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == "00000000" {
+			return strings.TrimSpace(fields[0])
+		}
+	}
+	return ""
+}
+
+func isLinuxVirtualSetupInterface(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{"lo", "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "tailscale", "mihomo", "cni", "flannel", "kube", "podman", "utun"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeSetupInterfaceForRuntime(cfg *SetupConfig) {

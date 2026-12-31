@@ -469,22 +469,17 @@ func remediateSystemdResolvedStub(ctx context.Context) error {
 }
 
 func replaceResolvConfSymlink(target string) {
-	current, err := os.Readlink("/etc/resolv.conf")
+	current, err := os.Readlink(linuxResolvConfPath)
 	if err == nil && current == target {
 		return
 	}
-	if err == nil || os.IsNotExist(err) {
-		_ = os.Remove("/etc/resolv.conf")
-		_ = os.Symlink(target, "/etc/resolv.conf")
-		return
+	if err != nil && !os.IsNotExist(err) {
+		backup := fmt.Sprintf("%s.msf-backup-%d", linuxResolvConfPath, time.Now().Unix())
+		if data, readErr := os.ReadFile(linuxResolvConfPath); readErr == nil {
+			_ = os.WriteFile(backup, data, 0o644)
+		}
 	}
-	backup := fmt.Sprintf("/etc/resolv.conf.msf-backup-%d", time.Now().Unix())
-	if renameErr := os.Rename("/etc/resolv.conf", backup); renameErr == nil {
-		_ = os.Symlink(target, "/etc/resolv.conf")
-		return
-	}
-	_ = os.Remove("/etc/resolv.conf")
-	_ = os.Symlink(target, "/etc/resolv.conf")
+	_ = atomicReplaceSymlink(linuxResolvConfPath, target)
 }
 
 func setupReservedPortChecks(ctx context.Context, listeners []setupPortListener, proxyModes ...string) []setupPortCheck {
