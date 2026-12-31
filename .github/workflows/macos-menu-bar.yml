@@ -5,13 +5,11 @@ on:
   pull_request:
     paths:
       - "macos/**"
-      - ".github/workflows/macos-menu-bar.yml"
   push:
     branches:
       - "main"
     paths:
       - "macos/**"
-      - ".github/workflows/macos-menu-bar.yml"
 
 permissions:
   contents: read

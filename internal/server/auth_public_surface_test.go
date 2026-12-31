@@ -21,7 +21,7 @@ func TestSetupCheckHidesSensitiveExistingConfigAndBlocksWildcardCORS(t *testing.
 		"proxyCore":          "mihomo",
 		"mosdnsEnabled":      true,
 		"subscription_urls":  "https://airport.example.com/sub?token=TOPSECRETTOKEN",
-		"mihomo_proxies":     "ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:443#node",
+		"mihomo_proxies":     "ss://YWVzLTI1Ni1nY206c2VjcmV0@example.com:443#node",
 		"github_https_proxy": "http://user:proxypass@10.0.0.2:8080",
 	}
 	initRes := requestJSON(t, app, http.MethodPost, "/api/v1/setup/initialize", "", initBody)
