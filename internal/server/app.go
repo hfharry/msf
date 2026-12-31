@@ -71,6 +71,7 @@ type App struct {
 	configApplyMu           sync.Mutex
 	settingsWriteMu         sync.Mutex
 	networkRuntimeMu        sync.Mutex
+	nftMu                   sync.Mutex
 	networkStateMu          sync.RWMutex
 	networkTransition       string
 	networkLastError        string
