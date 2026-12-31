@@ -162,7 +162,7 @@ func TestTunStartupDoesNotAcceptTransientLink(t *testing.T) {
 		}
 		return true
 	}
-	ready, err := waitForStartup(done, 1, probe)
+	ready, err := waitForStartup(done, nil, 1, probe)
 	if ready || err != nil || checks < 2 {
 		t.Fatalf("transient link accepted: ready=%t err=%v checks=%d", ready, err, checks)
 	}

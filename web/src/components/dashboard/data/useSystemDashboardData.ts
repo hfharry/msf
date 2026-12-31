@@ -12,6 +12,7 @@ export type DashboardService = {
   name: string;
   configured: boolean;
   running: boolean;
+  starting: boolean;
   cpuPercent: number;
   memoryBytes: number;
   memoryLabel?: string;
@@ -150,13 +151,16 @@ export function normalizeDashboardService(value: unknown): DashboardService {
   const raw = record(value);
   const name = String(raw.display_name ?? raw.label ?? raw.name ?? raw.id ?? "service");
   const key = String(raw.name ?? raw.id ?? name).toLowerCase();
+  const status = String(raw.status ?? raw.state ?? "").toLowerCase();
+  const starting = status === "starting";
   const uptime = raw.uptime_seconds ?? raw.uptime;
   const memory = raw.memory_bytes ?? raw.memory;
   return {
     key,
     name,
     configured: raw.installed !== false && raw.configured !== false,
-    running: Boolean(raw.running || raw.status === "running" || raw.active === true),
+    running: !starting && Boolean(raw.running || status === "running" || raw.active === true),
+    starting,
     cpuPercent: finiteNumber(raw.cpu_percent ?? raw.cpu),
     memoryBytes: typeof memory === "number" ? finiteNumber(memory) : 0,
     memoryLabel: typeof memory === "string" ? memory : undefined,

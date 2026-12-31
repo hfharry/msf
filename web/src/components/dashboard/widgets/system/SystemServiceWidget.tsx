@@ -31,7 +31,9 @@ export function SystemServiceWidget({ serviceKey, label, icon: Icon = Server, on
   const [feedback, setFeedback] = useState("");
   const service = useMemo(() => services.find((item) => item.key === serviceKey || item.key.includes(serviceKey)), [serviceKey, services]);
   const configured = service?.configured ?? false;
-  const running = service?.running ?? false;
+  const starting = service?.starting ?? false;
+  const running = !starting && (service?.running ?? false);
+  const active = running || starting;
 
   const run = async (action: ServiceAction) => {
     setPending(action);
@@ -62,7 +64,7 @@ export function SystemServiceWidget({ serviceKey, label, icon: Icon = Server, on
 
   return (
     <div className="@container flex h-full flex-col gap-2.5">
-      <div className="flex items-center justify-between"><span className="text-xs text-muted-foreground">状态</span><span className={`gary-status-pill text-xs ${running ? "text-green-700 dark:text-green-400" : "text-muted-foreground"}`}><i className={`h-1.5 w-1.5 rounded-full ${running ? "bg-green-500" : "bg-muted-foreground"}`} />{running ? "运行中" : "已停止"}</span></div>
+      <div className="flex items-center justify-between"><span className="text-xs text-muted-foreground">状态</span><span className={`gary-status-pill text-xs ${starting ? "text-amber-700 dark:text-amber-300" : running ? "text-green-700 dark:text-green-400" : "text-muted-foreground"}`}><i className={`h-1.5 w-1.5 rounded-full ${starting ? "bg-amber-500 animate-pulse" : running ? "bg-green-500" : "bg-muted-foreground"}`} />{starting ? "启动中" : running ? "运行中" : "已停止"}</span></div>
       <div className="grid gap-2 @min-[480px]:grid-cols-2">
         <Metric label="CPU" value={formatPercent(service.cpuPercent)} />
         <Metric label="内存" value={service.memoryLabel ?? formatBytes(service.memoryBytes)} />
@@ -70,7 +72,7 @@ export function SystemServiceWidget({ serviceKey, label, icon: Icon = Server, on
         {service.pid ? <Metric label="PID" value={String(service.pid)} /> : null}
       </div>
       <div className="mt-auto flex gap-2 pt-1">
-        {running ? <button type="button" disabled={pending !== null} onClick={() => void run("stop")} className="gary-glass-button flex-1 gap-1.5 rounded-xl px-3 py-2 text-xs text-destructive disabled:opacity-50"><Square className="h-3.5 w-3.5" />停止</button> : <button type="button" disabled={pending !== null} onClick={() => void run("start")} className="gary-glass-button flex-1 gap-1.5 rounded-xl px-3 py-2 text-xs text-green-600 disabled:opacity-50"><Play className="h-3.5 w-3.5" />启动</button>}
+        {active ? <button type="button" disabled={pending !== null} onClick={() => void run("stop")} className="gary-glass-button flex-1 gap-1.5 rounded-xl px-3 py-2 text-xs text-destructive disabled:opacity-50"><Square className="h-3.5 w-3.5" />停止</button> : <button type="button" disabled={pending !== null} onClick={() => void run("start")} className="gary-glass-button flex-1 gap-1.5 rounded-xl px-3 py-2 text-xs text-green-600 disabled:opacity-50"><Play className="h-3.5 w-3.5" />启动</button>}
         <button type="button" disabled={pending !== null} onClick={() => void run("restart")} className="gary-glass-button flex-1 gap-1.5 rounded-xl px-3 py-2 text-xs text-primary disabled:opacity-50"><RotateCw className={`h-3.5 w-3.5 ${pending === "restart" ? "animate-spin" : ""}`} />重启</button>
       </div>
       {feedback ? <p aria-live="polite" className="truncate text-[10px] text-muted-foreground">{feedback}</p> : null}

@@ -40,7 +40,9 @@ export default function MosdnsPage() {
   const [busy, setBusy] = useState("");
   const statusQuery = useApiPath<any>("/api/v1/mosdns/status", [], 3000);
   const status = apiData<any>(statusQuery.data, {});
-  const running = Boolean(status.running || status.status === "running");
+  const statusText = String(status.status ?? "").toLowerCase();
+  const starting = statusText === "starting";
+  const running = !starting && Boolean(status.running || statusText === "running");
   const version = String(status.version || "-");
   const cpu = status.cpu ?? status.cpu_percent;
   const memory = status.memory ?? status.memory_bytes;
@@ -73,6 +75,7 @@ export default function MosdnsPage() {
         description="DNS 服务管理与配置"
         version={version}
         running={running}
+        starting={starting}
         busy={busy}
         info={[
           { label: "版本", value: version },
