@@ -58,16 +58,20 @@ PY
   fi
   if [ "$(uname -s)" = "Linux" ]; then
     if provenance="$("$binary" version --json 2>&1)"; then
-      python3 -c '
-import json, sys
+      python3 - "$provenance" "$VERSION" "$COMMIT" "$TAG" <<'PY' || fail "$binary embedded provenance mismatch"
+import json
+import sys
+
 payload = json.loads(sys.argv[1])
-if payload.get("version") != sys.argv[2]:
-    raise SystemExit(f"version={payload.get(\"version\")!r}, want {sys.argv[2]!r}")
-if sys.argv[3] != "unknown" and payload.get("commit") != sys.argv[3]:
-    raise SystemExit(f"commit={payload.get(\"commit\")!r}, want {sys.argv[3]!r}")
-if payload.get("tag") != sys.argv[4]:
-    raise SystemExit(f"tag={payload.get(\"tag\")!r}, want {sys.argv[4]!r}")
-' "$provenance" "$VERSION" "$COMMIT" "$TAG" || fail "$binary embedded provenance mismatch"
+version, commit, tag = sys.argv[2], sys.argv[3], sys.argv[4]
+checks = [("version", version), ("tag", tag)]
+if commit != "unknown":
+    checks.append(("commit", commit))
+for key, expected in checks:
+    actual = payload.get(key)
+    if actual != expected:
+        raise SystemExit(f"{key}={actual!r}, want {expected!r}")
+PY
     fi
   fi
 }
