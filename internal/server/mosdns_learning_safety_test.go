@@ -19,11 +19,21 @@ import (
 func startLearningLifecycleFixture(t *testing.T, a *App, marker string) {
 	t.Helper()
 	quoted := "'" + strings.ReplaceAll(marker, "'", "'\\''") + "'"
-	installTestMosDNSBinary(t, a, "marker="+quoted+"\ntrap 'touch \"$marker\"; sleep 0.5; exit 0' TERM\nwhile :; do sleep 0.1; done\n")
+	installTestMosDNSBinary(t, a, "marker="+quoted+"\ntrap 'touch \"$marker\"; sleep 0.5; exit 0' TERM\n: > \"$marker.ready\"\nwhile :; do sleep 0.1; done\n")
 	if _, err := a.Services.Start(context.Background(), "mosdns"); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = a.Services.Shutdown(context.Background()) })
+	// The process can be running before its shell has installed the TERM trap.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(marker + ".ready"); err == nil {
+			break
+		} else if !os.IsNotExist(err) || time.Now().After(deadline) {
+			t.Fatalf("waiting for fake resolver signal handler: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func TestMosDNSLearningCanceledClientStillRestoresService(t *testing.T) {
