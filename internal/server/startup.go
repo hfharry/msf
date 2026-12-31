@@ -33,7 +33,11 @@ func configuredStartupProbe(name, config string) *startupProbe {
 		return nil
 	}
 	if name == "mosdns" {
+		// Prefer the public DNS ingress over auxiliary servers. When TCP
+		// and UDP share it, both must be bound by this process.
 		plugins, _ := cfg["plugins"].([]any)
+		primary := 0
+		var tcp, udp bool
 		for _, raw := range plugins {
 			p, _ := raw.(map[string]any)
 			typ, _ := p["type"].(string)
@@ -42,9 +46,26 @@ func configuredStartupProbe(name, config string) *startupProbe {
 			}
 			args, _ := p["args"].(map[string]any)
 			listen, _ := args["listen"].(string)
-			if port := portFromListen(listen, 0); port > 0 && port <= 65535 {
-				return socketStartupProbe(strings.TrimSuffix(typ, "_server"), port)
+			port := portFromListen(listen, 0)
+			if port <= 0 || port > 65535 {
+				continue
 			}
+			if primary == 0 || (port == 53 && primary != 53) {
+				primary, tcp, udp = port, false, false
+			}
+			if port == primary {
+				tcp = tcp || typ == "tcp_server"
+				udp = udp || typ == "udp_server"
+			}
+		}
+		switch {
+		case tcp && udp:
+			t, u := socketStartupProbe("tcp", primary), socketStartupProbe("udp", primary)
+			return &startupProbe{t.target + " and " + u.target, func(pid int) bool { return t.ready(pid) && u.ready(pid) }}
+		case udp:
+			return socketStartupProbe("udp", primary)
+		case tcp:
+			return socketStartupProbe("tcp", primary)
 		}
 		return nil
 	}

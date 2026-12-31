@@ -14,11 +14,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 type ServiceManager struct {
+	// Launches are serialized by mu. Status reads this PID without taking mu.
+	starting     atomic.Int64
 	startupProbe func(string, string) *startupProbe
 	app          *App
 	mu           sync.Mutex
@@ -89,8 +92,12 @@ func (sm *ServiceManager) Status(name string) ServiceStatus {
 	}
 	pid := readPID(spec.PIDFile)
 	if pid > 0 && processAliveCross(pid) {
-		status.Running = true
 		status.PID = pid
+		if sm.starting.Load() == int64(pid) {
+			status.Status = "starting"
+			return status
+		}
+		status.Running = true
 		status.Status = "running"
 		if metrics, ok := processResourceSnapshot(pid); ok {
 			status.Uptime = metrics.Uptime
@@ -149,6 +156,10 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 			return sm.Status(name), fmt.Errorf("mosdns cannot bind 53: %s", dns53.Message)
 		}
 	}
+	var probe *startupProbe
+	if sm.startupProbe != nil {
+		probe = sm.startupProbe(name, spec.Config)
+	}
 	if err := os.MkdirAll(filepath.Dir(spec.Stdout), 0755); err != nil {
 		return sm.Status(name), err
 	}
@@ -176,6 +187,10 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 		stdout.Close()
 		stderr.Close()
 		return sm.Status(name), err
+	}
+	if probe != nil {
+		sm.starting.Store(int64(cmd.Process.Pid))
+		defer sm.starting.Store(0)
 	}
 	if err := atomicWriteAssistantFile(spec.PIDFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644); err != nil {
 		// No waiter owns this child yet. Reap it before releasing the start lock.
@@ -213,10 +228,6 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 		}
 		sm.scheduleRestartLocked(name)
 	}()
-	var probe *startupProbe
-	if sm.startupProbe != nil {
-		probe = sm.startupProbe(name, spec.Config)
-	}
 	ready, startErr := waitForStartup(waitDone, cmd.Process.Pid, probe)
 	if startErr != nil {
 		// Kill only this launch. The existing waiter owns Wait and any retry.
@@ -232,10 +243,8 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 	if !ready {
 		removePIDFileIfMatches(spec.PIDFile, cmd.Process.Pid)
 	}
+	sm.starting.Store(0)
 	st := sm.Status(name)
-	if startErr != nil {
-		return st, fmt.Errorf("%s: %w", name, startErr)
-	}
 	if ready && st.Running && st.PID == cmd.Process.Pid {
 		sm.setDesired(name, true)
 		sm.app.afterServiceStart(name)
@@ -253,10 +262,13 @@ func (sm *ServiceManager) startLocked(ctx context.Context, name string) (Service
 	if len(lines) > 8 {
 		lines = lines[len(lines)-8:]
 	}
-	if len(lines) > 0 {
-		return st, fmt.Errorf("%s exited after start: %s", name, strings.Join(lines, "\n"))
+	if startErr == nil {
+		startErr = errors.New("exited after start")
 	}
-	return st, fmt.Errorf("%s exited after start", name)
+	if len(lines) > 0 {
+		return st, fmt.Errorf("%s %w: %s", name, startErr, strings.Join(lines, "\n"))
+	}
+	return st, fmt.Errorf("%s %w", name, startErr)
 }
 
 func (sm *ServiceManager) Stop(ctx context.Context, name string) (ServiceStatus, error) {
