@@ -142,12 +142,20 @@ func copyFileForRotation(src, dst string) error {
 // startLogRotationLoop runs the hourly size check for the lifetime of the
 // process; an immediate first pass catches growth from a previous run.
 func (a *App) startLogRotationLoop() {
+	bgDone := a.BackgroundContext().Done()
+	a.bgWG.Add(1)
 	go func() {
+		defer a.bgWG.Done()
 		a.rotateLogsIfLarge()
 		ticker := time.NewTicker(logRotateInterval)
 		defer ticker.Stop()
-		for range ticker.C {
-			a.rotateLogsIfLarge()
+		for {
+			select {
+			case <-bgDone:
+				return
+			case <-ticker.C:
+				a.rotateLogsIfLarge()
+			}
 		}
 	}()
 }

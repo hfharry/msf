@@ -160,11 +160,13 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=$DATA_DIR
+Environment=PATH=/usr/sbin:/sbin:/usr/bin:/bin
 Environment=MSF_DATA_DIR=$DATA_DIR
-ExecStart=$BIN_DEST serve --config $DATA_DIR --host $HOST --port $PORT
-# Strip msf-owned nft rules on every stop path (incl. crash/SIGKILL) so
-# traffic falls back to direct instead of blackholing while msf is down.
-ExecStopPost=-/bin/sh -c '/usr/sbin/nft delete table inet msf 2>/dev/null; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do /usr/sbin/ip rule del fwmark 1 table 100 2>/dev/null || break; done; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do /usr/sbin/ip -6 rule del fwmark 1 table 100 2>/dev/null || break; done; /usr/sbin/ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null; /usr/sbin/ip -6 route del local ::/0 dev lo table 100 2>/dev/null; true'
+ExecStart="$BIN_DEST" serve --config "$DATA_DIR" --host $HOST --port $PORT
+# Strip only msf-owned nftables and exact table-100 policy rule priorities on
+# every stop path (incl. crash/SIGKILL) so traffic falls back to direct without
+# deleting third-party policy rules.
+ExecStopPost=-/bin/sh -c 'if [ -x "$BIN_DEST" ]; then "$BIN_DEST" network-cleanup --config "$DATA_DIR"; else nft delete table inet msf 2>/dev/null || true; for p in \$(ip -N rule show 2>/dev/null | awk "\$2==\\"from\\"&&\$3==\\"all\\"&&\$4==\\"fwmark\\"&&(\$5==\\"0x1\\"||\$5==\\"1\\")&&(\$6==\\"lookup\\"||\$6==\\"table\\")&&\$7==\\"100\\"{sub(/:$/ ,\\"\\",\$1);print \$1}"); do ip rule del pref "\$p" 2>/dev/null || true; done; for p in \$(ip -6 -N rule show 2>/dev/null | awk "\$2==\\"from\\"&&\$3==\\"all\\"&&\$4==\\"fwmark\\"&&(\$5==\\"0x1\\"||\$5==\\"1\\")&&(\$6==\\"lookup\\"||\$6==\\"table\\")&&\$7==\\"100\\"{sub(/:$/ ,\\"\\",\$1);print \$1}"); do ip -6 rule del pref "\$p" 2>/dev/null || true; done; ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true; ip -6 route del local ::/0 dev lo table 100 2>/dev/null || true; fi'
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30

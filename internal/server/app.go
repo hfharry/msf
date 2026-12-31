@@ -93,6 +93,9 @@ type App struct {
 	dnsBenchmarkLastStarted time.Time
 	loginAttemptsMu         sync.Mutex
 	loginAttempts           map[string]*loginAttemptState
+	bgCtx                   context.Context
+	bgCancel                context.CancelFunc
+	bgWG                    sync.WaitGroup
 }
 
 type assistantCancelEntry struct {
@@ -127,6 +130,7 @@ func New(opts Options) (*App, error) {
 		return nil, err
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	app := &App{
 		DataDir:               opts.DataDir,
 		Version:               opts.Version,
@@ -139,6 +143,8 @@ func New(opts Options) (*App, error) {
 		smartResourceCancels:  make(map[string]smartResourceCancelEntry),
 		githubAPIBaseURL:      "https://api.github.com",
 		loginAttempts:         make(map[string]*loginAttemptState),
+		bgCtx:                 bgCtx,
+		bgCancel:              bgCancel,
 	}
 	if request, ok, readErr := readFactoryResetRequest(opts.DataDir); readErr == nil && ok {
 		app.operations.resetID = request.ResetID
@@ -166,7 +172,40 @@ func New(opts Options) (*App, error) {
 	return app, nil
 }
 
+func (a *App) BackgroundContext() context.Context {
+	if a.bgCtx != nil {
+		return a.bgCtx
+	}
+	return context.Background()
+}
+
+// SignalShutdown cancels background loops, active SSE streams, and in-flight
+// assistant or resource tasks so HTTP drain completes promptly on SIGTERM.
+func (a *App) SignalShutdown() {
+	if a.bgCancel != nil {
+		a.bgCancel()
+	}
+	a.assistantMu.Lock()
+	for id, entry := range a.assistantCancels {
+		if entry.Cancel != nil {
+			entry.Cancel()
+		}
+		delete(a.assistantCancels, id)
+	}
+	a.assistantMu.Unlock()
+	a.smartResourceMu.Lock()
+	for id, entry := range a.smartResourceCancels {
+		if entry.Cancel != nil {
+			entry.Cancel()
+		}
+		delete(a.smartResourceCancels, id)
+	}
+	a.smartResourceMu.Unlock()
+}
+
 func (a *App) Close() {
+	a.SignalShutdown()
+	a.bgWG.Wait()
 	if a.DB != nil {
 		_ = a.DB.Close()
 	}

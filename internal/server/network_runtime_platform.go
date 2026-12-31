@@ -72,15 +72,23 @@ func defaultApplyPlatformNetwork(ctx context.Context, a *App, cfg SetupConfig) e
 	return nil
 }
 
+var (
+	platformNetworkGOOS      = runtime.GOOS
+	platformNetworkEUID      = os.Geteuid
+	linuxClearNFTForShutdown = func(ctx context.Context, a *App) error {
+		_, err := a.clearNFT(ctx)
+		return err
+	}
+)
+
 func defaultRestorePlatformNetwork(ctx context.Context, a *App, cfg SetupConfig) error {
 	if IsMacOSRuntime() {
 		return a.restoreDarwinNetwork(ctx)
 	}
-	switch runtime.GOOS {
+	switch platformNetworkGOOS {
 	case "linux":
-		if os.Geteuid() == 0 {
-			_, err := a.clearNFT(ctx)
-			return err
+		if platformNetworkEUID() == 0 && (!IsDockerRuntime() || DockerCleanupNetworkOnExit()) && a.shouldCleanupDockerNetwork() {
+			return linuxClearNFTForShutdown(ctx, a)
 		}
 	}
 	return nil

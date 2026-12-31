@@ -103,12 +103,20 @@ func (a *App) pruneUpdateArtifacts() {
 
 // startRetentionLoop applies retention once at startup and then daily.
 func (a *App) startRetentionLoop() {
+	bgDone := a.BackgroundContext().Done()
+	a.bgWG.Add(1)
 	go func() {
+		defer a.bgWG.Done()
 		a.applyRetentionPolicies()
 		ticker := time.NewTicker(retentionInterval)
 		defer ticker.Stop()
-		for range ticker.C {
-			a.applyRetentionPolicies()
+		for {
+			select {
+			case <-bgDone:
+				return
+			case <-ticker.C:
+				a.applyRetentionPolicies()
+			}
 		}
 	}()
 }

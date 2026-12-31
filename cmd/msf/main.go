@@ -141,6 +141,10 @@ func run(args []string) error {
 		return serve(*configDir, *host, *port)
 	case "init", "migrate":
 		return server.MigrateDataDir(serverOptions(*configDir))
+	case "network-cleanup":
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return server.CleanupManagedLinuxNetwork(ctx)
 	case "reset-password":
 		dataDir := *configDir
 		if !configExplicit {
@@ -394,7 +398,7 @@ func serve(dataDir, host string, port int) error {
 
 	if !resetCompleted {
 		go func() {
-			restoreCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			restoreCtx, cancel := context.WithTimeout(app.BackgroundContext(), 60*time.Second)
 			defer cancel()
 			report := app.RestoreConfiguredRuntime(restoreCtx)
 			if len(report.Errors) > 0 {
@@ -413,20 +417,30 @@ func serve(dataDir, host string, port int) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = app.ShutdownRuntime(shutdownCtx)
-		_ = srv.Shutdown(shutdownCtx)
-	}()
 
 	app.LogInfo("update/scheduler.go:51", "更新调度器已启动", map[string]any{"interval": 86400, "auto_download": false})
 	app.LogInfo("componentupdate/scheduler.go:54", "组件更新调度器已启动", nil)
 	app.LogInfo("app/app.go:372", "HTTP 服务器启动", map[string]any{"addr": fmt.Sprintf("%s:%d", host, port)})
 	log.Printf("msf %s listening on http://%s:%d data=%s", version, host, port, dataDir)
-	err = srv.ListenAndServe()
+	return serveWithGracefulShutdown(ctx, app, srv, srv.ListenAndServe)
+}
+
+func serveWithGracefulShutdown(sigCtx context.Context, app *server.App, srv *http.Server, serveFn func() error) error {
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-sigCtx.Done()
+		app.SignalShutdown()
+		httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = srv.Shutdown(httpCtx)
+		cancelHTTP()
+		rtCtx, cancelRT := context.WithTimeout(context.Background(), 18*time.Second)
+		_ = app.ShutdownRuntime(rtCtx)
+		cancelRT()
+	}()
+	err := serveFn()
 	if errors.Is(err, http.ErrServerClosed) {
+		<-shutdownDone
 		return nil
 	}
 	return err
@@ -1072,6 +1086,7 @@ func ownedRuntimeSpecs(dataDir string) []ownedRuntimeSpec {
 	return []ownedRuntimeSpec{
 		{Name: "mihomo", PIDFile: filepath.Join(dataDir, "data", "mihomo.pid")},
 		{Name: "mosdns", PIDFile: filepath.Join(dataDir, "data", "mosdns.pid")},
+		{Name: "cloudflare-redirect", PIDFile: filepath.Join(dataDir, "data", "cloudflare-redirect", "cloudflare-redirect.pid")},
 	}
 }
 
@@ -1357,13 +1372,15 @@ func serviceCommand(action string, opts serviceOptions) error {
 	}
 }
 
-// systemdNFTCleanupExec strips msf-owned nftables state when the unit stops,
-// on every exit path systemd observes (graceful stop, timeout, SIGKILL,
-// crash).  The nft redirects point at ports that only exist while msf runs;
-// leftovers would blackhole gateway traffic until msf comes back.  The fwmark
-// loops mirror policyRouteRuleDeleteCommands in internal/server.
-const systemdNFTCleanupExec = "# delete msf nft rules on every stop path so traffic falls back to direct\n" +
-	"ExecStopPost=-/bin/sh -c '/usr/sbin/nft delete table inet msf 2>/dev/null; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do /usr/sbin/ip rule del fwmark 1 table 100 2>/dev/null || break; done; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do /usr/sbin/ip -6 rule del fwmark 1 table 100 2>/dev/null || break; done; /usr/sbin/ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null; /usr/sbin/ip -6 route del local ::/0 dev lo table 100 2>/dev/null; true'\n"
+// systemdNFTCleanupExec returns the ExecStopPost directive that removes only
+// msf-owned nftables and exact table-100 policy rule priorities on every stop
+// path, preferring the msf binary's network-cleanup command and falling back to
+// exact pref matching if the binary has already been removed.
+func systemdNFTCleanupExec(binDest, dataDir string) string {
+	return fmt.Sprintf("# delete only msf-owned nftables and exact table-100 policy rules on every stop path\n"+
+		"ExecStopPost=-/bin/sh -c 'if [ -x %q ]; then %q network-cleanup --config %q; else nft delete table inet msf 2>/dev/null || true; for p in $(ip -N rule show 2>/dev/null | awk \"\\$2==\\\"from\\\"&&\\$3==\\\"all\\\"&&\\$4==\\\"fwmark\\\"&&(\\$5==\\\"0x1\\\"||\\$5==\\\"1\\\")&&(\\$6==\\\"lookup\\\"||\\$6==\\\"table\\\")&&\\$7==\\\"100\\\"{sub(/:$/ ,\\\"\\\",\\$1);print \\$1}\"); do ip rule del pref \"$p\" 2>/dev/null || true; done; for p in $(ip -6 -N rule show 2>/dev/null | awk \"\\$2==\\\"from\\\"&&\\$3==\\\"all\\\"&&\\$4==\\\"fwmark\\\"&&(\\$5==\\\"0x1\\\"||\\$5==\\\"1\\\")&&(\\$6==\\\"lookup\\\"||\\$6==\\\"table\\\")&&\\$7==\\\"100\\\"{sub(/:$/ ,\\\"\\\",\\$1);print \\$1}\"); do ip -6 rule del pref \"$p\" 2>/dev/null || true; done; ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true; ip -6 route del local ::/0 dev lo table 100 2>/dev/null || true; fi'\n",
+		binDest, binDest, dataDir)
+}
 
 func installSystemdService(opts serviceOptions) error {
 	if currentEUID() != 0 {
@@ -1397,9 +1414,10 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=%s
+Environment=PATH=/usr/sbin:/sbin:/usr/bin:/bin
 Environment=MSF_DATA_DIR=%s
-ExecStart=%s serve --config %s --host %s --port %d
-`+systemdNFTCleanupExec+`Restart=on-failure
+ExecStart=%q serve --config %q --host %s --port %d
+`+systemdNFTCleanupExec(binDest, opts.DataDir)+`Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30
 LimitNOFILE=1048576
@@ -1407,7 +1425,32 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 `, opts.DataDir, opts.DataDir, binDest, opts.DataDir, opts.Host, opts.Port)
-	if err := os.WriteFile(servicePath, []byte(body), 0644); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(servicePath), "."+opts.ServiceName+".service.new-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.WriteString(body); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Chmod(0644); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, servicePath); err != nil {
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := runVisible("systemctl", "daemon-reload"); err != nil {
