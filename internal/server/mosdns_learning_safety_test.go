@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,20 +20,63 @@ import (
 func startLearningLifecycleFixture(t *testing.T, a *App, marker string) {
 	t.Helper()
 	quoted := "'" + strings.ReplaceAll(marker, "'", "'\\''") + "'"
-	installTestMosDNSBinary(t, a, "marker="+quoted+"\ntrap 'touch \"$marker\"; sleep 0.5; exit 0' TERM\n: > \"$marker.ready\"\nwhile :; do sleep 0.1; done\n")
-	if _, err := a.Services.Start(context.Background(), "mosdns"); err != nil {
+	_ = os.Remove(marker)
+	_ = os.Remove(marker + ".ready")
+	_ = os.Remove(marker + ".ready.tmp")
+	installTestMosDNSBinary(t, a, "marker="+quoted+"\ntrap 'touch \"$marker\"; sleep 0.5; exit 0' TERM\nprintf '%s\\n' \"$$\" > \"$marker.ready.tmp\" && mv -f \"$marker.ready.tmp\" \"$marker.ready\"\nwhile :; do sleep 0.1; done\n")
+	st, err := a.Services.Start(context.Background(), "mosdns")
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = a.Services.Shutdown(context.Background()) })
+	wantPID := strconv.Itoa(st.PID)
 	// The process can be running before its shell has installed the TERM trap.
+	// Match the exact launched PID so stale markers or repeated restarts cannot pass early.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if _, err := os.Stat(marker + ".ready"); err == nil {
+		if data, err := os.ReadFile(marker + ".ready"); err == nil && strings.TrimSpace(string(data)) == wantPID {
 			break
-		} else if !os.IsNotExist(err) || time.Now().After(deadline) {
+		} else if err != nil && !os.IsNotExist(err) {
 			t.Fatalf("waiting for fake resolver signal handler: %v", err)
+		} else if time.Now().After(deadline) {
+			t.Fatalf("waiting for fake resolver PID %s signal handler: last=%q err=%v", wantPID, strings.TrimSpace(string(data)), err)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestMosDNSLearningFixtureRepeatedStartWaitsForNewProcessHandler(t *testing.T) {
+	a := newTestApp(t)
+	marker := filepath.Join(t.TempDir(), "term-received")
+	if err := os.WriteFile(marker, []byte("stale"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker+".ready", []byte("999999\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	startLearningLifecycleFixture(t, a, marker)
+	first := a.Services.Status("mosdns")
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("stale TERM marker was not cleared: %v", err)
+	}
+	got, err := os.ReadFile(marker + ".ready")
+	if err != nil || strings.TrimSpace(string(got)) != strconv.Itoa(first.PID) {
+		t.Fatalf("ready marker %q did not match first PID %d (err=%v)", string(got), first.PID, err)
+	}
+	if _, err := a.Services.Stop(context.Background(), "mosdns"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("first fixture did not handle TERM: %v", err)
+	}
+	startLearningLifecycleFixture(t, a, marker)
+	second := a.Services.Status("mosdns")
+	if second.PID == first.PID {
+		t.Fatalf("expected a new PID on restart, got %d", second.PID)
+	}
+	got, err = os.ReadFile(marker + ".ready")
+	if err != nil || strings.TrimSpace(string(got)) != strconv.Itoa(second.PID) {
+		t.Fatalf("ready marker %q did not match second PID %d (err=%v)", string(got), second.PID, err)
 	}
 }
 
