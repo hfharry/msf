@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AppHeader } from "@/components/AppHeader";
 import { Sidebar } from "@/components/Sidebar";
@@ -8,9 +8,12 @@ import { MobileNav } from "@/components/MobileNav";
 import { Fab } from "@/components/Fab";
 import { GlassFilterDefs } from "@/components/liquid-glass/GlassFilterDefs";
 import { cn } from "@/lib/utils";
-import { DiagnosticsDialog } from "@/components/system/DiagnosticsDialog";
 import { StartupIssuesBanner } from "@/components/system/StartupIssuesBanner";
 import { AssistantWidget } from "@/components/assistant/AssistantWidget";
+
+const DiagnosticsDialog = lazy(() =>
+  import("@/components/system/DiagnosticsDialog").then((m) => ({ default: m.DiagnosticsDialog })),
+);
 
 interface AppShellProps {
   children: React.ReactNode;
@@ -79,7 +82,11 @@ export function AppShell({
       <MobileNav />
       <Fab />
       <AssistantWidget />
-      {diagnosticsOpen ? <DiagnosticsDialog onClose={() => setDiagnosticsOpen(false)} /> : null}
+      {diagnosticsOpen ? (
+        <Suspense fallback={null}>
+          <DiagnosticsDialog onClose={() => setDiagnosticsOpen(false)} />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

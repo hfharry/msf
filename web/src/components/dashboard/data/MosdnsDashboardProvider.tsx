@@ -171,7 +171,21 @@ export function MosdnsDashboardProvider({ children }: { children: ReactNode }) {
     } catch (reason) { if (mounted.current) fail(reason, "MosDNS 控制数据加载失败"); } finally { request.current.control = false; if (mounted.current) setLoading(false); }
   }, []);
 
-  useEffect(() => { if (!counts.overview) return; void refreshOverview(); const timer = window.setInterval(() => void refreshOverview(), 5000); return () => window.clearInterval(timer); }, [counts.overview, refreshOverview]);
+  useEffect(() => {
+    if (!counts.overview) return;
+    void refreshOverview();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshOverview();
+    }, 5000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void refreshOverview();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [counts.overview, refreshOverview]);
   useEffect(() => {
     if (!counts.query) return;
     void refreshTrend();

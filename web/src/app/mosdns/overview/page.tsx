@@ -24,6 +24,7 @@ import { SolidPlate } from "@/components/liquid-glass/SolidPlate";
 import { cn } from "@/lib/utils";
 import { apiData, apiList, formatBytes, formatPercent } from "@/lib/api";
 import { useApiPath } from "@/lib/use-api";
+import { resolveServiceStartingState } from "@/features/services/serviceStartingState";
 import { EChartCanvas, echarts, type EChartsOption } from "@/components/charts/EChartCanvas";
 import { TimeWindowSelector } from "@/components/charts/TimeWindowSelector";
 import { timestampMs, type TimeWindowSeconds } from "@/components/charts/timeSeries";
@@ -663,7 +664,8 @@ export default function MosdnsOverviewPage() {
   const currentQueries = backendBuckets.length > 0 ? trend.buckets.reduce((sum, bucket) => sum + bucket.queries, 0) : entries.length;
   const latestBucketDuration = [...trend.buckets].reverse().find((bucket) => bucket.queries > 0)?.durationMs;
   const currentDuration = latestBucketDuration ?? numberValue(entries[0]?.duration_ms || entries[0]?.elapsed_ms || entries[0]?.cost_ms || entries[0]?.ms || entries[0]?.duration || avgDuration);
-  const running = Boolean(data.running || data.status === "running");
+  const serviceState = resolveServiceStartingState(data);
+  const running = serviceState.running;
   const insightViews: Array<{
     key: "domains" | "clients" | "slow";
     label: string;
@@ -687,8 +689,8 @@ export default function MosdnsOverviewPage() {
           description="DNS 服务运行状态与查询统计"
           actions={(
             <div className="gary-status-pill flex items-center gap-2">
-            <span className={cn("h-2 w-2 rounded-full", running ? "bg-green-500 animate-pulse" : "bg-gray-400")} />
-            <span className="text-sm text-muted-foreground">{running ? "运行中" : "已停止"}</span>
+            <span className={cn("h-2 w-2 rounded-full", serviceState.starting ? "bg-amber-500 animate-pulse" : running ? "bg-green-500 animate-pulse" : "bg-gray-400")} />
+            <span className="text-sm text-muted-foreground">{serviceState.label}</span>
             </div>
           )}
         />

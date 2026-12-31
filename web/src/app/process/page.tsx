@@ -7,6 +7,7 @@ import { AppShell } from "@/components/AppShell";
 import { useToaster, ToastStack } from "@/components/Toaster";
 import { api, apiList } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { resolveServiceStartingState, serviceConvergenceIntervalMs } from "@/features/services/serviceStartingState";
 
 interface ServiceItem {
   name: string;
@@ -44,8 +45,7 @@ function logHref(name: string) {
 }
 
 function isRunning(service: ServiceItem) {
-  const status = String(service.status || "").toLowerCase();
-  return service.running === true || ["running", "active", "ok"].includes(status);
+  return resolveServiceStartingState(service).running;
 }
 
 export default function ProcessPage() {
@@ -55,8 +55,8 @@ export default function ProcessPage() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
 
-  const loadServices = useCallback(async () => {
-    setLoading(true);
+  const loadServices = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const payload = await api("/api/v1/services");
       const list = apiList<ServiceItem>(payload, ["data", "services", "items"])
@@ -64,25 +64,36 @@ export default function ProcessPage() {
         .filter((service) => service.supported !== false);
       setServices(list);
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "服务列表加载失败");
+      if (!silent) showToast(error instanceof Error ? error.message : "服务列表加载失败");
     } finally {
       setLoading(false);
     }
   }, [showToast]);
 
   useEffect(() => {
-    loadServices();
+    void loadServices(false);
   }, [loadServices]);
 
+  const convergenceMs = useMemo(() => serviceConvergenceIntervalMs(services), [services]);
+  useEffect(() => {
+    if (!convergenceMs) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadServices(true);
+    }, convergenceMs);
+    return () => window.clearInterval(timer);
+  }, [convergenceMs, loadServices]);
+
   const runningCount = services.filter(isRunning).length;
-  const stoppedCount = services.length - runningCount;
+  const startingCount = services.filter((service) => resolveServiceStartingState(service).starting).length;
+  const stoppedCount = services.length - runningCount - startingCount;
   const stats: [string, number, string?][] = useMemo(
     () => [
       ["总进程数", services.length],
       ["运行中", runningCount, "text-green-600 dark:text-green-400"],
+      ...(startingCount > 0 ? [["启动中", startingCount, "text-amber-600 dark:text-amber-400"] as [string, number, string?]] : []),
       ["已停止", stoppedCount, stoppedCount > 0 ? "text-red-500" : undefined],
     ],
-    [runningCount, services.length, stoppedCount]
+    [runningCount, services.length, startingCount, stoppedCount]
   );
 
   const runAction = async (service: ServiceItem, action: "start" | "stop" | "restart") => {
@@ -90,7 +101,7 @@ export default function ProcessPage() {
     try {
       await api(`/api/v1/services/${encodeURIComponent(service.name)}/${action}?wait=1&timeout=5`, { method: "POST" });
       showToast(`${service.display_name || service.displayName || service.name} ${action === "start" ? "已启动" : action === "stop" ? "已停止" : "已重启"}`);
-      await loadServices();
+      await loadServices(false);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "服务操作失败");
     } finally {
@@ -110,7 +121,7 @@ export default function ProcessPage() {
             <p className="text-sm text-muted-foreground">管理所有服务进程的启动、停止和监控</p>
           </div>
           <button
-            onClick={loadServices}
+            onClick={() => void loadServices(false)}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-[8px] border border-border bg-background text-sm font-medium text-foreground hover:bg-muted transition-colors disabled:opacity-50"
           >
@@ -119,7 +130,7 @@ export default function ProcessPage() {
           </button>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className={cn("grid grid-cols-1 gap-4", startingCount > 0 ? "md:grid-cols-4" : "md:grid-cols-3")}>
           {stats.map(([label, value, color]) => (
             <div key={label} className="bg-card p-5 rounded-[10px] border border-border/50 shadow-sm">
               <div className="text-sm text-muted-foreground">{label}</div>
@@ -130,7 +141,9 @@ export default function ProcessPage() {
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {services.map((service) => {
-            const serviceRunning = isRunning(service);
+            const serviceState = resolveServiceStartingState(service);
+            const serviceRunning = serviceState.running;
+            const serviceStarting = serviceState.starting;
             const serviceBusy = busy[service.name] === true;
             const displayName = service.display_name || service.displayName || service.name;
             return (
@@ -149,20 +162,31 @@ export default function ProcessPage() {
                   <span
                     className={cn(
                       "inline-flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-full font-medium",
-                      serviceRunning
-                        ? "bg-green-500/10 text-green-600 dark:text-green-400"
-                        : "bg-muted text-muted-foreground"
+                      serviceStarting
+                        ? "bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                        : serviceRunning
+                          ? "bg-green-500/10 text-green-600 dark:text-green-400"
+                          : "bg-muted text-muted-foreground"
                     )}
                   >
-                    <span className={cn("h-1.5 w-1.5 rounded-full", serviceRunning ? "bg-green-500 animate-pulse" : "bg-muted-foreground")} />
-                    {serviceRunning ? "运行中" : "已停止"}
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full",
+                        serviceStarting
+                          ? "bg-amber-500 animate-pulse"
+                          : serviceRunning
+                            ? "bg-green-500 animate-pulse"
+                            : "bg-muted-foreground"
+                      )}
+                    />
+                    {serviceState.label}
                   </span>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3 mt-4">
                   <div className="bg-muted/30 rounded-[8px] p-3">
                     <div className="text-xs text-muted-foreground">进程 ID</div>
-                    <div className="text-sm font-semibold text-foreground mt-0.5 tabular-nums">{serviceRunning && service.pid ? service.pid : "-"}</div>
+                    <div className="text-sm font-semibold text-foreground mt-0.5 tabular-nums">{serviceState.active && service.pid ? service.pid : "-"}</div>
                   </div>
                   <div className="bg-muted/30 rounded-[8px] p-3">
                     <div className="text-xs text-muted-foreground flex items-center gap-1">
@@ -175,17 +199,17 @@ export default function ProcessPage() {
 
                 <div className="flex items-center gap-2 mt-4">
                   <button
-                    onClick={() => runAction(service, serviceRunning ? "stop" : "start")}
+                    onClick={() => runAction(service, serviceState.canStop ? "stop" : "start")}
                     disabled={serviceBusy || service.installed === false}
                     className={cn(
                       "flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-[8px] text-sm font-medium transition-colors disabled:opacity-50",
-                      serviceRunning
+                      serviceState.canStop
                         ? "bg-destructive text-white hover:bg-destructive/90"
                         : "bg-green-600 text-white hover:bg-green-600/90"
                     )}
                   >
-                    {serviceRunning ? <Square className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                    {serviceRunning ? "停止" : "启动"}
+                    {serviceState.canStop ? <Square className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                    {serviceState.canStop ? "停止" : "启动"}
                   </button>
                   <button
                     onClick={() => runAction(service, "restart")}

@@ -43,6 +43,7 @@ function DeferredRules() {
 import { api, apiData, formatBytes, formatPercent } from "@/lib/api";
 import { normalizeMihomoTrafficHistory } from "@/components/dashboard/data/useMihomoDashboardData";
 import { useApiPath } from "@/lib/use-api";
+import { resolveServiceStartingState } from "@/features/services/serviceStartingState";
 import { copyText } from "@/lib/clipboard";
 import { ToastStack, useToaster } from "@/components/Toaster";
 
@@ -441,7 +442,8 @@ export default function MihomoOverviewPage() {
   const configText = String(configResponse.content || configResponse.config || "");
   const networkData = apiData<any>(networkQuery.data, {});
   const stats = data.stats || data;
-  const running = Boolean(data.running || data.status === "running");
+  const serviceState = resolveServiceStartingState(data);
+  const running = serviceState.running;
   const version = String(data.version || "-");
   const connections = String(data.activeConnections ?? data.active_connections ?? stats.activeConnections ?? stats.active_connections ?? 0);
   const overviewDownloadSpeedValue = Number(data.downloadSpeed ?? data.download_speed ?? stats.downloadSpeed ?? stats.download_speed ?? 0);
@@ -564,8 +566,8 @@ export default function MihomoOverviewPage() {
             <>
               <span className="rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary ring-1 ring-primary/25">{version}</span>
               <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                <span className={(running ? "bg-emerald-500 animate-pulse" : "bg-gray-400") + " h-2 w-2 rounded-full"} />
-                {running ? "running" : "stopped"}
+                <span className={(serviceState.starting ? "bg-amber-500 animate-pulse" : running ? "bg-emerald-500 animate-pulse" : "bg-gray-400") + " h-2 w-2 rounded-full"} />
+                {serviceState.starting ? "启动中" : running ? "running" : "stopped"}
               </span>
               <a
                 href="/ui/"
