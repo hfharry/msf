@@ -183,4 +183,5 @@ func (a *App) startLogRotationLoop() {
 func (a *App) StartMaintenanceTasks() {
 	a.startLogRotationLoop()
 	a.startRetentionLoop()
+	a.startTelemetryHistoryLoop()
 }

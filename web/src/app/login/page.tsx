@@ -15,7 +15,6 @@ import {
 } from "lucide-react";
 
 import { LoginLogoShowcase } from "@/components/login/LoginLogoShowcase";
-import { GlassFilterDefs } from "@/components/liquid-glass/GlassFilterDefs";
 import { SceneBackdrop } from "@/components/liquid-glass/SceneBackdrop";
 import GlassSurface from "@/components/react-bits/GlassSurface";
 import GradientWaves from "@/components/react-bits/GradientWaves";
@@ -61,7 +60,7 @@ function readLoginWavePalette(root: HTMLElement): LoginWavePalette {
   };
 }
 
-const LOGIN_ANNOUNCEMENT_ID = "2026-12-v0.6.7.3-vless-reality";
+const LOGIN_ANNOUNCEMENT_ID = "2026-12-v0.7.0-perf-and-history";
 const LOGIN_ANNOUNCEMENT_HIDDEN_KEY = `msf-login-announcement:${LOGIN_ANNOUNCEMENT_ID}:hidden`;
 const LOGIN_ANNOUNCEMENT_SESSION_KEY = `msf-login-announcement:${LOGIN_ANNOUNCEMENT_ID}:session`;
 
@@ -182,7 +181,6 @@ export default function LoginPage() {
         <SceneBackdrop />
       ) : (
         <GradientWaves
-          key={`${skinMode}-${isDarkTheme ? "dark" : "light"}-${qualityMode}`}
           className="msf-login-gradient-waves"
           horizonColor={wavePalette.horizon}
           waveColor={wavePalette.wave}
@@ -200,16 +198,19 @@ export default function LoginPage() {
           detail={qualityProfile.detail}
           brightness={1}
           opacity={1}
+          saturation={isDarkTheme ? 0.9 : 1.062}
+          contrast={isDarkTheme ? 1.24 : 1.32}
+          postBrightness={isDarkTheme ? 0.9 : 1}
           mouseInteraction={sceneMode === "dynamic" && qualityMode === "full"}
           parallaxStrength={qualityMode === "full" ? 0.28 : 0}
-          grain={qualityMode === "full"}
-          grainIntensity={0.015}
+          grain={false}
+          grainIntensity={0}
           maxRenderPixels={qualityProfile.pixels}
           maxDpr={qualityProfile.dpr}
-          powerPreference="high-performance"
+          maxFps={qualityProfile.fps}
+          powerPreference="low-power"
         />
       )}
-      <GlassFilterDefs />
 
       <a className="msf-login-skip" href="#login-form">
         跳到登录表单
@@ -235,28 +236,28 @@ export default function LoginPage() {
             <span className="msf-login-announcement-icon" aria-hidden="true"><Megaphone /></span>
             <div>
               <p>本次更新</p>
-              <h2 id="login-announcement-title">v0.6.7.3 VLESS Reality 导入修复</h2>
+              <h2 id="login-announcement-title">v0.7.0 渲染重构与历史趋势持久化</h2>
             </div>
           </div>
 
           <ol className="msf-login-announcement-features">
             <li>
-              <strong>兼容新版 Xray 服务端</strong>
-              <span>手动导入 VLESS Reality 链接时，Mihomo 配置会保留有效的 ML-KEM 选项。</span>
+              <strong>Three.js 渲染与毛玻璃性能优化</strong>
+              <span>波浪背景升级为清晰的 3D 网格，助手球改为按需唤醒，并精简毛玻璃与按钮过渡开销。</span>
             </li>
             <li>
-              <strong>PVE 容器 DNS 排查</strong>
-              <span>FAQ 补充了 Debian LXC 在 DNS 留空时出现本机转发回路告警的处理方法。</span>
+              <strong>折线图 360 秒历史常驻</strong>
+              <span>仪表盘、MosDNS 概述和 Mihomo 概览改为后端持续采集，首次打开即可直接查看历史趋势。</span>
             </li>
           </ol>
 
           <p className="msf-login-announcement-note">
             <strong>升级提示</strong>
-            如果此前导入的节点缺少 ML-KEM 选项，可以在升级后重新导入原链接。
+            无需修改配置；服务重启后内存中的 360 秒历史趋势会自动重新积累。
           </p>
 
           <div className="msf-login-announcement-actions">
-            <a href="https://github.com/scoltzero/msf/releases/tag/v0.6.7.3" target="_blank" rel="noreferrer">查看完整更新</a>
+            <a href="https://github.com/scoltzero/msf/releases/tag/v0.7.0" target="_blank" rel="noreferrer">查看完整更新</a>
             <button type="button" onClick={hideAnnouncementPermanently}>不再显示</button>
           </div>
         </aside>
@@ -318,6 +319,7 @@ export default function LoginPage() {
             width="min(100%, 29rem)"
             height="auto"
             borderRadius={38}
+            disableDisplacement
             className="msf-login-card"
           >
             <div className="msf-login-mobile-logo">
@@ -387,20 +389,14 @@ export default function LoginPage() {
               ) : null}
 
               <button type="submit" disabled={busy} className="msf-login-submit">
-                <GlassSurface
-                  width="100%"
-                  height="3.45rem"
-                  borderRadius={15}
-                  saturation={1.14}
-                  className="msf-login-submit-glass"
-                >
+                <span className="msf-login-submit-glass">
                   {busy ? (
                     <Loader2 className="msf-login-spinner" aria-hidden="true" />
                   ) : (
                     <LogIn aria-hidden="true" />
                   )}
                   <span>{busy ? "登录中..." : "登录"}</span>
-                </GlassSurface>
+                </span>
               </button>
             </form>
 
