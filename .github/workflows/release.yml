@@ -197,17 +197,17 @@ jobs:
           for _ in 1 2 3 4 5 6; do
             release_json="$(gh api "repos/${{ github.repository }}/releases/tags/${{ needs.source.outputs.tag }}")"
             if python3 - "$release_json" "$amd64_sha" "$arm64_sha" <<'PY'
-import json, sys
-rel = json.loads(sys.argv[1])
-expected = {
-    "msf-linux-amd64.tar.gz": "sha256:" + sys.argv[2].lower(),
-    "msf-linux-arm64.tar.gz": "sha256:" + sys.argv[3].lower(),
-}
-actual = {a.get("name"): str(a.get("digest") or "").lower() for a in rel.get("assets", [])}
-for name, want in expected.items():
-    if actual.get(name) != want:
-        raise SystemExit(1)
-PY
+          import json, sys
+          rel = json.loads(sys.argv[1])
+          expected = {
+              "msf-linux-amd64.tar.gz": "sha256:" + sys.argv[2].lower(),
+              "msf-linux-arm64.tar.gz": "sha256:" + sys.argv[3].lower(),
+          }
+          actual = {a.get("name"): str(a.get("digest") or "").lower() for a in rel.get("assets", [])}
+          for name, want in expected.items():
+              if actual.get(name) != want:
+                  raise SystemExit(1)
+          PY
             then
               verified=1
               break
