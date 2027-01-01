@@ -60,7 +60,7 @@ func (a *App) writeTextFile(rel, content string) error {
 		_, _ = a.DB.Exec(`insert into config_histories(service,file_path,content,comment,created_by,created_at,updated_at) values(?,?,?,?,?,?,?)`,
 			serviceFromPath(rel), rel, string(old), "auto backup before save", "system", nowString(), nowString())
 	}
-	return os.WriteFile(path, []byte(content), 0644)
+	return atomicWriteFile(path, []byte(content), 0o644)
 }
 
 func (a *App) writeTextFileDirect(rel, content string) error {
@@ -68,10 +68,7 @@ func (a *App) writeTextFileDirect(rel, content string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(content), 0644)
+	return atomicWriteFile(path, []byte(content), 0o644)
 }
 
 func serviceFromPath(path string) string {

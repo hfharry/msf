@@ -1375,12 +1375,16 @@ func (a *App) handleMihomoRuleProviders(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *App) handleMihomoRuleProvidersPut(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req map[string]any
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if err := a.updateMihomoConfigSections(req, "rule-providers"); err != nil {
+	if _, err := a.applyMihomoConfigMutationWithRestart(r.Context(), false, false, func() error {
+		return a.updateMihomoConfigSections(req, "rule-providers")
+	}); err != nil {
 		writeError(w, http.StatusBadRequest, "write_failed", err.Error())
 		return
 	}

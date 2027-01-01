@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import * as ipaddr from "ipaddr.js";
 import { GlassSurface } from "@/components/liquid-glass/GlassSurface";
-import { formatBytes } from "@/lib/api";
+import { api, apiData, formatBytes } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { MIHOMO_DOWNLOAD_COLOR, MIHOMO_UPLOAD_COLOR } from "./visualColors";
 import type { OverviewConnection } from "./OverviewWidgets";
@@ -78,6 +78,20 @@ function getColorScheme(): "dark" | "light" {
 }
 
 async function fetchOrigin(source: EarthOriginSource) {
+  try {
+    const payload = await api<Record<string, any>>("/api/v1/network/info");
+    const info = apiData<Record<string, any>>(payload, payload) || {};
+    const entry = source === "global"
+      ? (info.ipsb ?? info.international ?? info.global_exit)
+      : (info.ipip ?? info.domestic ?? info.china_exit);
+    const localIP = typeof entry === "string" ? entry : String(entry?.ip || "");
+    if (isValidIP(localIP)) {
+      return localIP;
+    }
+  } catch {
+    // Fall back to direct lookup when backend network info does not include exit IP.
+  }
+
   if (source === "global") {
     const response = await fetch(`https://api.ip.sb/geoip?t=${Date.now()}`);
     if (!response.ok) throw new Error("ip.sb request failed");

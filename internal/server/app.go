@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -54,6 +55,7 @@ type App struct {
 	monitorMu               sync.Mutex
 	monitorNetworkLast      monitorNetworkSample
 	monitorNetworkCache     map[string]any
+	telemetry               *telemetryHistoryStore
 	logSnapshotMu           sync.Mutex
 	logSnapshotEpoch        string
 	logSnapshotRevision     uint64
@@ -90,6 +92,22 @@ type App struct {
 	dnsBenchmarkMu          sync.Mutex
 	dnsBenchmarkRunning     bool
 	dnsBenchmarkLastStarted time.Time
+	loginAttemptsMu         sync.Mutex
+	loginAttempts           map[string]*loginAttemptState
+	bgCtx                   context.Context
+	bgCancel                context.CancelFunc
+	bgWG                    sync.WaitGroup
+	controlMu               sync.Mutex
+	controlServer           *http.Server
+	controlListener         net.Listener
+	controlSockPath         string
+	controlTempDir          string
+	apiTokenLastUsed        sync.Map
+	mihomoVersionMu         sync.Mutex
+	mihomoVersionPath       string
+	mihomoVersionModTime    int64
+	mihomoVersionSize       int64
+	mihomoVersionValue      string
 }
 
 type assistantCancelEntry struct {
@@ -124,17 +142,22 @@ func New(opts Options) (*App, error) {
 		return nil, err
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	app := &App{
 		DataDir:               opts.DataDir,
 		Version:               opts.Version,
 		Build:                 opts.Build,
 		DB:                    db,
+		telemetry:             newTelemetryHistoryStore(),
 		operations:            newOperationController(),
 		requestProcessRestart: opts.RequestProcessRestart,
 		assistantCancels:      make(map[string]assistantCancelEntry),
 		smartResourceJobs:     make(map[string]smartResourceState),
 		smartResourceCancels:  make(map[string]smartResourceCancelEntry),
 		githubAPIBaseURL:      "https://api.github.com",
+		loginAttempts:         make(map[string]*loginAttemptState),
+		bgCtx:                 bgCtx,
+		bgCancel:              bgCancel,
 	}
 	if request, ok, readErr := readFactoryResetRequest(opts.DataDir); readErr == nil && ok {
 		app.operations.resetID = request.ResetID
@@ -162,7 +185,42 @@ func New(opts Options) (*App, error) {
 	return app, nil
 }
 
+func (a *App) BackgroundContext() context.Context {
+	if a.bgCtx != nil {
+		return a.bgCtx
+	}
+	return context.Background()
+}
+
+// SignalShutdown cancels background loops, active SSE streams, and in-flight
+// assistant or resource tasks so HTTP drain completes promptly on SIGTERM.
+func (a *App) SignalShutdown() {
+	if a.bgCancel != nil {
+		a.bgCancel()
+	}
+	a.assistantMu.Lock()
+	for id, entry := range a.assistantCancels {
+		if entry.Cancel != nil {
+			entry.Cancel()
+		}
+		delete(a.assistantCancels, id)
+	}
+	a.assistantMu.Unlock()
+	a.smartResourceMu.Lock()
+	for id, entry := range a.smartResourceCancels {
+		if entry.Cancel != nil {
+			entry.Cancel()
+		}
+		delete(a.smartResourceCancels, id)
+	}
+	a.smartResourceMu.Unlock()
+}
+
 func (a *App) Close() {
+	a.SignalShutdown()
+	a.stopTelemetryHistoryLoop()
+	a.closeLocalControlSocket()
+	a.bgWG.Wait()
 	if a.DB != nil {
 		_ = a.DB.Close()
 	}
@@ -261,9 +319,7 @@ func (a *App) withCommonMiddleware(next http.Handler) http.Handler {
 			a.logHTTPRequest(r, rec.statusCode(), time.Since(start))
 		}()
 		rec.Header().Add("Vary", "Origin")
-		rec.Header().Set("Access-Control-Allow-Origin", "*")
-		rec.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		rec.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		applySameOriginCORS(rec, r)
 		if r.Method == http.MethodOptions {
 			rec.WriteHeader(http.StatusNoContent)
 			return
@@ -321,6 +377,22 @@ func (a *App) withCommonMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(rec, r)
 	})
+}
+
+func applySameOriginCORS(w http.ResponseWriter, r *http.Request) {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return
+	}
+	if strings.EqualFold(parsed.Host, strings.TrimSpace(r.Host)) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+	}
 }
 
 func factoryResetSafeModePath(path string) bool {

@@ -33,13 +33,14 @@ import (
 )
 
 var (
-	version           = "0.1.0-dev"
-	buildCommit       = "unknown"
-	buildTag          = "unknown"
-	buildTagCommit    = "unknown"
-	buildSourceCommit = "unknown"
-	buildDirty        = "unknown"
-	buildTime         = ""
+	version               = "0.1.0-dev"
+	buildCommit           = "unknown"
+	buildTag              = "unknown"
+	buildTagCommit        = "unknown"
+	buildSourceCommit     = "unknown"
+	buildDirty            = "unknown"
+	buildTime             = ""
+	defaultGitHubRepoSlug = "scoltzero/msf"
 )
 
 var (
@@ -89,6 +90,7 @@ func run(args []string) error {
 	fs.IntVar(lines, "lines", 100, "log lines")
 	repo := fs.String("repo", defaultGitHubRepo(), "GitHub repository for update")
 	updateURL := fs.String("url", "", "release tarball URL for update")
+	updateSHA256 := fs.String("sha256", "", "expected SHA-256 hex digest for update archive")
 	daemon := fs.Bool("d", false, "daemon mode placeholder")
 	versionFlag := fs.Bool("v", false, "print version")
 	fs.BoolVar(versionFlag, "version", false, "print version")
@@ -141,6 +143,10 @@ func run(args []string) error {
 		return serve(*configDir, *host, *port)
 	case "init", "migrate":
 		return server.MigrateDataDir(serverOptions(*configDir))
+	case "network-cleanup":
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return server.CleanupManagedLinuxNetwork(ctx)
 	case "reset-password":
 		dataDir := *configDir
 		if !configExplicit {
@@ -170,7 +176,7 @@ func run(args []string) error {
 	case "doctor":
 		return runDoctor(resolveInstalledDataDirOrDefault(*configDir, configExplicit, *serviceName), *serviceName)
 	case "update":
-		return updateRuntime(updateOptions{Repo: *repo, URL: *updateURL, Prefix: *prefix, DataDir: *configDir, DataDirExplicit: configExplicit, Host: *host, HostExplicit: hostExplicit, Port: *port, PortExplicit: portExplicit, ServiceName: *serviceName})
+		return updateRuntime(updateOptions{Repo: *repo, URL: *updateURL, SHA256: *updateSHA256, Prefix: *prefix, DataDir: *configDir, DataDirExplicit: configExplicit, Host: *host, HostExplicit: hostExplicit, Port: *port, PortExplicit: portExplicit, ServiceName: *serviceName})
 	case "service":
 		action := ""
 		if fs.NArg() > 0 {
@@ -363,6 +369,9 @@ func serve(dataDir, host string, port int) error {
 		return err
 	}
 	defer app.Close()
+	if err := app.StartLocalControlSocket(); err != nil {
+		log.Printf("warning: failed to start local control socket: %v", err)
+	}
 	resetCtx, resetCancel := context.WithTimeout(context.Background(), 90*time.Second)
 	resetCompleted, resetErr := app.CompletePendingFactoryReset(resetCtx)
 	resetCancel()
@@ -394,7 +403,7 @@ func serve(dataDir, host string, port int) error {
 
 	if !resetCompleted {
 		go func() {
-			restoreCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			restoreCtx, cancel := context.WithTimeout(app.BackgroundContext(), 60*time.Second)
 			defer cancel()
 			report := app.RestoreConfiguredRuntime(restoreCtx)
 			if len(report.Errors) > 0 {
@@ -413,20 +422,30 @@ func serve(dataDir, host string, port int) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = app.ShutdownRuntime(shutdownCtx)
-		_ = srv.Shutdown(shutdownCtx)
-	}()
 
 	app.LogInfo("update/scheduler.go:51", "更新调度器已启动", map[string]any{"interval": 86400, "auto_download": false})
 	app.LogInfo("componentupdate/scheduler.go:54", "组件更新调度器已启动", nil)
 	app.LogInfo("app/app.go:372", "HTTP 服务器启动", map[string]any{"addr": fmt.Sprintf("%s:%d", host, port)})
 	log.Printf("msf %s listening on http://%s:%d data=%s", version, host, port, dataDir)
-	err = srv.ListenAndServe()
+	return serveWithGracefulShutdown(ctx, app, srv, srv.ListenAndServe)
+}
+
+func serveWithGracefulShutdown(sigCtx context.Context, app *server.App, srv *http.Server, serveFn func() error) error {
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-sigCtx.Done()
+		app.SignalShutdown()
+		httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = srv.Shutdown(httpCtx)
+		cancelHTTP()
+		rtCtx, cancelRT := context.WithTimeout(context.Background(), 18*time.Second)
+		_ = app.ShutdownRuntime(rtCtx)
+		cancelRT()
+	}()
+	err := serveFn()
 	if errors.Is(err, http.ErrServerClosed) {
+		<-shutdownDone
 		return nil
 	}
 	return err
@@ -1072,6 +1091,7 @@ func ownedRuntimeSpecs(dataDir string) []ownedRuntimeSpec {
 	return []ownedRuntimeSpec{
 		{Name: "mihomo", PIDFile: filepath.Join(dataDir, "data", "mihomo.pid")},
 		{Name: "mosdns", PIDFile: filepath.Join(dataDir, "data", "mosdns.pid")},
+		{Name: "cloudflare-redirect", PIDFile: filepath.Join(dataDir, "data", "cloudflare-redirect", "cloudflare-redirect.pid")},
 	}
 }
 
@@ -1188,6 +1208,7 @@ func pathWithin(path, root string) bool {
 type updateOptions struct {
 	Repo            string
 	URL             string
+	SHA256          string
 	Prefix          string
 	DataDir         string
 	DataDirExplicit bool
@@ -1253,6 +1274,13 @@ func updateRuntime(opts updateOptions) error {
 		if err := downloadFile(opts.URL, archivePath); err != nil {
 			return err
 		}
+	}
+	expectedSHA256, err := resolveExpectedUpdateSHA256(opts, archiveName, tmp, downloadApp, appErr)
+	if err != nil {
+		return err
+	}
+	if err := verifyFileSHA256(archivePath, expectedSHA256); err != nil {
+		return err
 	}
 	if err := extractTarGZ(archivePath, tmp); err != nil {
 		return err
@@ -1357,13 +1385,15 @@ func serviceCommand(action string, opts serviceOptions) error {
 	}
 }
 
-// systemdNFTCleanupExec strips msf-owned nftables state when the unit stops,
-// on every exit path systemd observes (graceful stop, timeout, SIGKILL,
-// crash).  The nft redirects point at ports that only exist while msf runs;
-// leftovers would blackhole gateway traffic until msf comes back.  The fwmark
-// loops mirror policyRouteRuleDeleteCommands in internal/server.
-const systemdNFTCleanupExec = "# delete msf nft rules on every stop path so traffic falls back to direct\n" +
-	"ExecStopPost=-/bin/sh -c '/usr/sbin/nft delete table inet msf 2>/dev/null; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do /usr/sbin/ip rule del fwmark 1 table 100 2>/dev/null || break; done; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do /usr/sbin/ip -6 rule del fwmark 1 table 100 2>/dev/null || break; done; /usr/sbin/ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null; /usr/sbin/ip -6 route del local ::/0 dev lo table 100 2>/dev/null; true'\n"
+// systemdNFTCleanupExec returns the ExecStopPost directive that removes only
+// msf-owned nftables and exact table-100 policy rule priorities on every stop
+// path, preferring the msf binary's network-cleanup command and falling back to
+// exact pref matching if the binary has already been removed.
+func systemdNFTCleanupExec(binDest, dataDir string) string {
+	return fmt.Sprintf("# delete only msf-owned nftables and exact table-100 policy rules on every stop path\n"+
+		"ExecStopPost=-/bin/sh -c 'if [ -x %q ]; then %q network-cleanup --config %q; else nft delete table inet msf 2>/dev/null || true; for p in $(ip -N rule show 2>/dev/null | awk \"\\$2==\\\"from\\\"&&\\$3==\\\"all\\\"&&\\$4==\\\"fwmark\\\"&&(\\$5==\\\"0x1\\\"||\\$5==\\\"1\\\")&&(\\$6==\\\"lookup\\\"||\\$6==\\\"table\\\")&&\\$7==\\\"100\\\"{sub(/:$/ ,\\\"\\\",\\$1);print \\$1}\"); do ip rule del pref \"$p\" 2>/dev/null || true; done; for p in $(ip -6 -N rule show 2>/dev/null | awk \"\\$2==\\\"from\\\"&&\\$3==\\\"all\\\"&&\\$4==\\\"fwmark\\\"&&(\\$5==\\\"0x1\\\"||\\$5==\\\"1\\\")&&(\\$6==\\\"lookup\\\"||\\$6==\\\"table\\\")&&\\$7==\\\"100\\\"{sub(/:$/ ,\\\"\\\",\\$1);print \\$1}\"); do ip -6 rule del pref \"$p\" 2>/dev/null || true; done; ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true; ip -6 route del local ::/0 dev lo table 100 2>/dev/null || true; fi'\n",
+		binDest, binDest, dataDir)
+}
 
 func installSystemdService(opts serviceOptions) error {
 	if currentEUID() != 0 {
@@ -1397,9 +1427,10 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=%s
+Environment=PATH=/usr/sbin:/sbin:/usr/bin:/bin
 Environment=MSF_DATA_DIR=%s
-ExecStart=%s serve --config %s --host %s --port %d
-`+systemdNFTCleanupExec+`Restart=on-failure
+ExecStart=%q serve --config %q --host %s --port %d
+`+systemdNFTCleanupExec(binDest, opts.DataDir)+`Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30
 LimitNOFILE=1048576
@@ -1407,7 +1438,32 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 `, opts.DataDir, opts.DataDir, binDest, opts.DataDir, opts.Host, opts.Port)
-	if err := os.WriteFile(servicePath, []byte(body), 0644); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(servicePath), "."+opts.ServiceName+".service.new-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.WriteString(body); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Chmod(0644); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, servicePath); err != nil {
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := runVisible("systemctl", "daemon-reload"); err != nil {
@@ -1599,6 +1655,10 @@ func downloadFile(rawURL, dest string) error {
 }
 
 func extractTarGZ(archivePath, dest string) error {
+	const (
+		maxEntryBytes   int64 = 256 << 20
+		maxArchiveBytes int64 = 512 << 20
+	)
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return err
@@ -1611,6 +1671,7 @@ func extractTarGZ(archivePath, dest string) error {
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	base, _ := filepath.Abs(dest)
+	var totalBytes int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -1626,26 +1687,132 @@ func extractTarGZ(archivePath, dest string) error {
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(abs, os.FileMode(hdr.Mode)); err != nil {
+			if err := os.MkdirAll(abs, os.FileMode(hdr.Mode).Perm()); err != nil {
 				return err
 			}
-		case tar.TypeReg:
+		case tar.TypeReg, tar.TypeRegA:
 			if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
 				return err
 			}
-			out, err := os.OpenFile(abs, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode))
+			out, err := os.OpenFile(abs, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode).Perm())
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(out, tr); err != nil {
-				_ = out.Close()
+			remaining := maxArchiveBytes - totalBytes
+			if remaining > maxEntryBytes {
+				remaining = maxEntryBytes
+			}
+			n, err := io.Copy(out, io.LimitReader(tr, remaining+1))
+			closeErr := out.Close()
+			if err != nil {
+				_ = os.Remove(abs)
 				return err
 			}
-			if err := out.Close(); err != nil {
-				return err
+			if closeErr != nil {
+				_ = os.Remove(abs)
+				return closeErr
+			}
+			if n > remaining {
+				_ = os.Remove(abs)
+				return fmt.Errorf("archive entry %q exceeds maximum allowed size", hdr.Name)
+			}
+			totalBytes += n
+		default:
+			return fmt.Errorf("archive contains unsupported non-regular entry: %s", hdr.Name)
+		}
+	}
+}
+
+func resolveExpectedUpdateSHA256(opts updateOptions, archiveName, tmpDir string, downloadApp *server.App, appErr error) (string, error) {
+	if raw := strings.TrimSpace(opts.SHA256); raw != "" {
+		return parseSHA256Digest(raw)
+	}
+	sidecarURL := opts.URL + ".sha256"
+	sidecarPath := filepath.Join(tmpDir, archiveName+".sha256")
+	var dlErr error
+	if appErr == nil && downloadApp != nil {
+		dlErr = downloadApp.DownloadFile(sidecarURL, sidecarPath, nil)
+	} else {
+		dlErr = downloadFile(sidecarURL, sidecarPath)
+	}
+	if dlErr == nil {
+		if raw, err := os.ReadFile(sidecarPath); err == nil {
+			if digest, parseErr := parseSHA256Digest(string(raw)); parseErr == nil {
+				return digest, nil
 			}
 		}
 	}
+	if strings.TrimSpace(opts.Repo) != "" {
+		if digest, err := fetchGitHubReleaseAssetSHA256(opts.Repo, archiveName); err == nil {
+			return digest, nil
+		}
+	}
+	return "", fmt.Errorf("cannot verify update archive sha256 checksum: sidecar %s unavailable and no --sha256 provided", sidecarURL)
+}
+
+func parseSHA256Digest(raw string) (string, error) {
+	text := strings.TrimSpace(raw)
+	if fields := strings.Fields(text); len(fields) > 0 {
+		text = fields[0]
+	}
+	text = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(text)), "sha256:")
+	if len(text) != 64 {
+		return "", fmt.Errorf("invalid sha256 digest %q", raw)
+	}
+	if _, err := hex.DecodeString(text); err != nil {
+		return "", fmt.Errorf("invalid sha256 digest %q: %w", raw, err)
+	}
+	return text, nil
+}
+
+func fetchGitHubReleaseAssetSHA256(repo, assetName string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/"+strings.Trim(repo, "/")+"/releases/latest", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "msf-updater")
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("github release api returned HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Assets []struct {
+			Name   string `json:"name"`
+			Digest string `json:"digest"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&payload); err != nil {
+		return "", err
+	}
+	for _, asset := range payload.Assets {
+		if asset.Name == assetName && strings.TrimSpace(asset.Digest) != "" {
+			return parseSHA256Digest(asset.Digest)
+		}
+	}
+	return "", fmt.Errorf("release metadata does not provide sha256 digest for %s", assetName)
+}
+
+func verifyFileSHA256(path, expectedHex string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(actual, expectedHex) {
+		return fmt.Errorf("update archive sha256 checksum mismatch: got %s, want %s", actual, expectedHex)
+	}
+	return nil
 }
 
 func findFile(root, name string) (string, error) {
@@ -1677,6 +1844,9 @@ func runVisible(name string, args ...string) error {
 
 func defaultGitHubRepo() string {
 	if v := strings.TrimSpace(os.Getenv("MSF_GITHUB_REPO")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(defaultGitHubRepoSlug); v != "" {
 		return v
 	}
 	return "scoltzero/msf"

@@ -84,25 +84,54 @@ func policyChanges(family string, enabled bool, rules, routes string) []policyCh
 	return changes
 }
 
+func isIPv6UnsupportedError(out []byte, err error) bool {
+	if err == nil {
+		return false
+	}
+	combined := strings.ToLower(string(out) + " " + err.Error())
+	return strings.Contains(combined, "address family not supported") ||
+		strings.Contains(combined, "eafnosupport") ||
+		strings.Contains(combined, "ipv6 is disabled") ||
+		strings.Contains(combined, "protocol not supported")
+}
+
 func planPolicyRoutes(ctx context.Context, output *bytes.Buffer, enableIPv6 bool) ([]policyChange, error) {
+	return planPolicyRoutesWithRunner(ctx, output, enableIPv6, combinedOutputWithTimeout)
+}
+
+func planPolicyRoutesWithRunner(
+	ctx context.Context,
+	output *bytes.Buffer,
+	enableIPv6 bool,
+	run func(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error),
+) ([]policyChange, error) {
 	var plan []policyChange
 	for _, family := range []string{"-4", "-6"} {
-		inspect := func(args ...string) (string, error) {
+		inspect := func(args ...string) (string, bool, error) {
 			args = append([]string{family, "-N"}, args...)
-			out, err := combinedOutputWithTimeout(ctx, 3*time.Second, "ip", args...)
+			out, err := run(ctx, 3*time.Second, "ip", args...)
 			if err != nil {
+				if family == "-6" && !enableIPv6 && isIPv6UnsupportedError(out, err) {
+					return "", true, nil
+				}
 				appendCommandOutput(output, out)
-				return "", fmt.Errorf("inspect ip %s: %w", strings.Join(args, " "), err)
+				return "", false, fmt.Errorf("inspect ip %s: %w", strings.Join(args, " "), err)
 			}
-			return string(out), nil
+			return string(out), false, nil
 		}
-		rules, err := inspect("rule", "show")
+		rules, skipped, err := inspect("rule", "show")
 		if err != nil {
 			return nil, err
 		}
-		routes, err := inspect("route", "show", "table", "all", "type", "local", "exact", "default", "dev", "lo")
+		if skipped {
+			continue
+		}
+		routes, skipped, err := inspect("route", "show", "table", "all", "type", "local", "exact", "default", "dev", "lo")
 		if err != nil {
 			return nil, err
+		}
+		if skipped {
+			continue
 		}
 		plan = append(plan, policyChanges(family, family == "-4" || enableIPv6, rules, routes)...)
 	}

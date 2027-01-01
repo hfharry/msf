@@ -143,11 +143,18 @@ func (a *App) installComponent(component string, emit func(DownloadEvent)) error
 	}
 	url := asset.URL
 	emit(DownloadEvent{Status: "running", Progress: 5, Message: "downloading " + url})
-	tmp := filepath.Join(a.DataDir, "data", component+".download")
-	_ = os.Remove(tmp)
+	if err := os.MkdirAll(filepath.Join(a.DataDir, "data"), 0o755); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(filepath.Join(a.DataDir, "data"), component+".download-*")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmp)
 	verifiedDigest, err := a.downloadVerifiedFile(url, asset.Digest, tmp, emit)
 	if err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
 	verifiedEvent := DownloadEvent{
@@ -478,8 +485,9 @@ func extractGzipBinary(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, reader); err != nil {
+	if _, err := copyWithLimit(out, reader, maxExtractedEntryBytes); err != nil {
 		_ = out.Close()
+		_ = os.Remove(dst)
 		return err
 	}
 	if err := out.Close(); err != nil {
@@ -528,6 +536,8 @@ func (a *App) downloadResolvedRouteContext(ctx context.Context, route githubRout
 	var written int64
 	total := resp.ContentLength
 	buf := make([]byte, 128*1024)
+	lastEmit := time.Now()
+	lastProgress := 8
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
@@ -540,9 +550,18 @@ func (a *App) downloadResolvedRouteContext(ctx context.Context, route githubRout
 				if progress > 55 {
 					progress = 55
 				}
-				emit(DownloadEvent{Status: "running", Progress: progress, Message: fmt.Sprintf("downloaded %d/%d bytes", written, total)})
+				now := time.Now()
+				if (progress != lastProgress && now.Sub(lastEmit) >= 250*time.Millisecond) || written >= total {
+					lastEmit = now
+					lastProgress = progress
+					emit(DownloadEvent{Status: "running", Progress: progress, Message: fmt.Sprintf("downloaded %d/%d bytes", written, total)})
+				}
 			} else if emit != nil {
-				emit(DownloadEvent{Status: "running", Progress: 15, Message: fmt.Sprintf("downloaded %d bytes", written)})
+				now := time.Now()
+				if now.Sub(lastEmit) >= 250*time.Millisecond {
+					lastEmit = now
+					emit(DownloadEvent{Status: "running", Progress: 15, Message: fmt.Sprintf("downloaded %d bytes", written)})
+				}
 			}
 		}
 		if readErr == io.EOF {
@@ -742,6 +761,7 @@ func untarGz(src, dest string) error {
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	var totalBytes int64
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -749,6 +769,9 @@ func untarGz(src, dest string) error {
 		}
 		if err != nil {
 			return err
+		}
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA && h.Typeflag != tar.TypeDir {
+			return fmt.Errorf("archive contains unsupported non-regular entry %q", h.Name)
 		}
 		name := filepath.Base(h.Name)
 		if name == "" || name == "." {
@@ -762,15 +785,25 @@ func untarGz(src, dest string) error {
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return err
 		}
-		out, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, h.FileInfo().Mode())
+		out, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, h.FileInfo().Mode().Perm())
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(out, tr); err != nil {
-			out.Close()
+		remaining := maxExtractedArchiveBytes - totalBytes
+		if remaining > maxExtractedEntryBytes {
+			remaining = maxExtractedEntryBytes
+		}
+		n, err := copyWithLimit(out, tr, remaining)
+		closeErr := out.Close()
+		if err != nil {
+			_ = os.Remove(path)
 			return err
 		}
-		out.Close()
+		if closeErr != nil {
+			_ = os.Remove(path)
+			return closeErr
+		}
+		totalBytes += n
 	}
 	return nil
 }

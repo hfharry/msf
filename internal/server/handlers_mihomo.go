@@ -59,6 +59,7 @@ func (a *App) registerMihomoRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/mihomo/rules-config", a.handleMihomoRulesConfigPut)
 
 	mux.HandleFunc("GET /api/v1/mihomo/traffic", a.handleMihomoTraffic)
+	mux.HandleFunc("GET /api/v1/mihomo/history", a.handleMihomoHistory)
 	mux.HandleFunc("GET /api/v1/mihomo/connections", a.handleMihomoConnections)
 	mux.HandleFunc("DELETE /api/v1/mihomo/connections", a.handleMihomoConnectionsClose)
 	mux.HandleFunc("DELETE /api/v1/mihomo/connections/{id}", a.handleMihomoConnectionClose)
@@ -392,17 +393,21 @@ func (a *App) handleMihomoProviderConfig(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *App) handleMihomoProviderConfigPut(w http.ResponseWriter, r *http.Request) {
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
 	var req map[string]any
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if err := a.updateMihomoConfigSections(req, "rule-providers"); err != nil {
+	restarted, err := a.applyMihomoConfigMutation(r.Context(), false, func() error {
+		return a.updateMihomoConfigSections(req, "rule-providers")
+	})
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "write_failed", err.Error())
 		return
 	}
-	_, _ = a.Services.Restart(r.Context(), "mihomo")
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "restart_required": false, "data": a.mihomoRuleProvidersPayload()})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "restart_required": false, "restarted": restarted, "data": a.mihomoRuleProvidersPayload()})
 }
 
 func (a *App) handleMihomoRulesConfig(w http.ResponseWriter, r *http.Request) {
@@ -436,6 +441,15 @@ func (a *App) handleMihomoTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": a.mihomoTrafficCachedPayload()})
+}
+
+func (a *App) handleMihomoHistory(w http.ResponseWriter, r *http.Request) {
+	seconds := clampTelemetrySeconds(queryInt(r, "seconds", telemetryHistoryRetentionSeconds))
+	points := a.telemetry.mihomoHistoryPoints(seconds)
+	if len(points) == 0 {
+		points = []mihomoHistorySample{a.sampleLiveMihomoHistoryPoint(time.Now())}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": points})
 }
 
 func (a *App) handleMihomoConnections(w http.ResponseWriter, r *http.Request) {
@@ -727,17 +741,39 @@ func (a *App) proxyMihomoRequestOrJSON(w http.ResponseWriter, r *http.Request, m
 
 func (a *App) mihomoVersion() string {
 	st := a.Services.Status("mihomo")
-	if !st.Installed {
+	if !st.Installed || strings.TrimSpace(st.BinaryPath) == "" {
 		return "not-installed"
 	}
-	out, err := exec.Command(st.BinaryPath, "-v").CombinedOutput()
+	info, statErr := os.Stat(st.BinaryPath)
+	if statErr == nil {
+		modNano := info.ModTime().UnixNano()
+		size := info.Size()
+		a.mihomoVersionMu.Lock()
+		if a.mihomoVersionPath == st.BinaryPath && a.mihomoVersionModTime == modNano && a.mihomoVersionSize == size && a.mihomoVersionValue != "" {
+			cached := a.mihomoVersionValue
+			a.mihomoVersionMu.Unlock()
+			return cached
+		}
+		a.mihomoVersionMu.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, st.BinaryPath, "-v").CombinedOutput()
+	version := "installed"
 	if err == nil {
-		v := strings.TrimSpace(string(out))
-		if v != "" {
-			return v
+		if v := strings.TrimSpace(string(out)); v != "" {
+			version = v
 		}
 	}
-	return "installed"
+	if statErr == nil {
+		a.mihomoVersionMu.Lock()
+		a.mihomoVersionPath = st.BinaryPath
+		a.mihomoVersionModTime = info.ModTime().UnixNano()
+		a.mihomoVersionSize = info.Size()
+		a.mihomoVersionValue = version
+		a.mihomoVersionMu.Unlock()
+	}
+	return version
 }
 
 func readYAMLFile(path string, dst any) error {

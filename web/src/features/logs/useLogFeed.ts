@@ -177,6 +177,8 @@ export function useLogFeed<E, T extends { id: string }>({
       if (!active) return Promise.resolve();
       if (!poll)
         poll = window.setInterval(() => {
+          if (document.visibilityState === "hidden") return;
+          if (source && source.readyState === EventSource.OPEN) return;
           if (!request) void refresh();
         }, 8000);
       return refresh();

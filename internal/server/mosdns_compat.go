@@ -472,19 +472,17 @@ func (a *App) writeJSONFile(rel string, value any) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, append(b, '\n'), 0644)
+	return atomicWriteFile(path, append(b, '\n'), 0o644)
 }
 
 func (a *App) writeJSONFilePrivate(rel string, value any) error {
-	if err := a.writeJSONFile(rel, value); err != nil {
-		return err
-	}
 	path, err := a.safePath(rel)
 	if err != nil {
 		return err
 	}
-	return os.Chmod(path, 0600)
+	b, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(path, append(b, '\n'), 0o600)
 }

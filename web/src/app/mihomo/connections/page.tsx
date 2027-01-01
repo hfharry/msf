@@ -416,10 +416,10 @@ export default function MihomoConnectionsPage() {
     });
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (background = false) => {
     if (loadInFlightRef.current) return;
     loadInFlightRef.current = true;
-    setLoading(true);
+    if (!background) setLoading(true);
     try {
       const [connectionsPayload, trafficPayload] = await Promise.all([
         api<any>("/api/v1/mihomo/connections?limit=500"),
@@ -454,7 +454,7 @@ export default function MihomoConnectionsPage() {
     } catch (err) {
       const message = err instanceof Error ? err.message : "加载连接失败";
       setError(message);
-      showToast(message);
+      if (!background) showToast(message);
     } finally {
       setLoading(false);
       loadInFlightRef.current = false;
@@ -462,13 +462,22 @@ export default function MihomoConnectionsPage() {
   }, [showToast, updateSelected]);
 
   useEffect(() => {
-    void load();
+    void load(false);
   }, [load]);
 
   useEffect(() => {
     if (paused) return;
-    const timer = window.setInterval(() => void load(), 1000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void load(true);
+    }, 1000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void load(true);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [load, paused]);
 
   const filtered = useMemo(() => {

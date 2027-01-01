@@ -17,7 +17,7 @@ import (
 // copytruncate strategy, done in-process so it also works on hosts without
 // logrotate (Docker, fnOS).
 const (
-	logRotateInterval = time.Hour
+	logRotateInterval = 5 * time.Minute
 )
 
 // Rotation budgets are tiered by free space on the log filesystem so small
@@ -53,8 +53,11 @@ func (a *App) managedLogPaths() []string {
 	return []string{
 		filepath.Join(a.DataDir, "logs", "mihomo.out.log"),
 		filepath.Join(a.DataDir, "logs", "mihomo.err.log"),
+		filepath.Join(a.DataDir, "logs", "mosdns.log"),
+		filepath.Join(a.DataDir, "configs", "logs", "mosdns.log"),
 		filepath.Join(a.DataDir, "logs", "mosdns.out.log"),
 		filepath.Join(a.DataDir, "logs", "mosdns.err.log"),
+		filepath.Join(a.DataDir, "logs", "cloudflare-redirect.log"),
 		filepath.Join(a.DataDir, "logs", "msf.log"),
 		filepath.Join(a.DataDir, "logs", "supervisor", "supervisord.log"),
 	}
@@ -98,7 +101,12 @@ func rotateLogIfLarge(path string, threshold int64, backups int) error {
 			return err
 		}
 	}
-	if err := copyFileForRotation(path, logBackupPath(path, 1)); err != nil {
+	if err := copyFileForRotation(path, logBackupPath(path, 1), threshold); err != nil {
+		// Even if backup creation fails (for example under ENOSPC), truncate the
+		// active log so a runaway file cannot fill the root filesystem.
+		if truncErr := os.Truncate(path, 0); truncErr != nil {
+			return truncErr
+		}
 		return err
 	}
 	return os.Truncate(path, 0)
@@ -108,7 +116,7 @@ func logBackupPath(path string, index int) string {
 	return filepath.Join(filepath.Dir(path), filepath.Base(path)+"."+strconv.Itoa(index))
 }
 
-func copyFileForRotation(src, dst string) error {
+func copyFileForRotation(src, dst string, maxBytes int64) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -118,12 +126,21 @@ func copyFileForRotation(src, dst string) error {
 	if err != nil {
 		return err
 	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		if _, err := in.Seek(info.Size()-maxBytes, io.SeekStart); err != nil {
+			return err
+		}
+	}
 	tmp := dst + ".rotating"
 	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	var reader io.Reader = in
+	if maxBytes > 0 {
+		reader = io.LimitReader(in, maxBytes)
+	}
+	if _, err := io.Copy(out, reader); err != nil {
 		out.Close()
 		os.Remove(tmp)
 		return err
@@ -142,12 +159,20 @@ func copyFileForRotation(src, dst string) error {
 // startLogRotationLoop runs the hourly size check for the lifetime of the
 // process; an immediate first pass catches growth from a previous run.
 func (a *App) startLogRotationLoop() {
+	bgDone := a.BackgroundContext().Done()
+	a.bgWG.Add(1)
 	go func() {
+		defer a.bgWG.Done()
 		a.rotateLogsIfLarge()
 		ticker := time.NewTicker(logRotateInterval)
 		defer ticker.Stop()
-		for range ticker.C {
-			a.rotateLogsIfLarge()
+		for {
+			select {
+			case <-bgDone:
+				return
+			case <-ticker.C:
+				a.rotateLogsIfLarge()
+			}
 		}
 	}()
 }
@@ -158,4 +183,5 @@ func (a *App) startLogRotationLoop() {
 func (a *App) StartMaintenanceTasks() {
 	a.startLogRotationLoop()
 	a.startRetentionLoop()
+	a.startTelemetryHistoryLoop()
 }

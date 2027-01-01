@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const dockerUpdateDisabledReason = "Docker containers should be updated by pulling a new image"
@@ -93,23 +94,67 @@ func (a *App) ShutdownRuntime(ctx context.Context) error {
 	var errs []error
 	cfg, _ := a.latestSetupConfig()
 	cfg.defaults()
+	// Clear msf-owned nft/policy routes before stopping child proxies so LAN
+	// flows fall back to direct instead of blackholing, while honoring the
+	// Docker opt-out guard inside defaultRestorePlatformNetwork.
 	if err := restorePlatformNetwork(ctx, a, cfg); err != nil {
 		errs = append(errs, err)
 	}
 	if err := a.Services.Shutdown(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	// While msf is down its nft redirect target (7877/7896) is gone; leftover
-	// rules would blackhole every TCP flow through the gateway until msf
-	// returns.  Clear what we own on every exit path we control — systemd's
-	// ExecStopPost covers the ones we don't (SIGKILL, crash).  Docker keeps
-	// its explicit opt-out for preserving rules across container restarts.
-	if runtime.GOOS == "linux" && (!IsDockerRuntime() || DockerCleanupNetworkOnExit()) && a.shouldCleanupDockerNetwork() {
-		if _, clearErr := a.clearNFT(ctx); clearErr != nil {
-			errs = append(errs, clearErr)
-		}
-	}
 	return errors.Join(errs...)
+}
+
+// CleanupManagedLinuxNetwork removes only msf-owned nftables table and exact
+// managed policy route priorities/local routes (used by systemd ExecStopPost
+// and uninstall fallback so third-party table 100 rules are never touched).
+func CleanupManagedLinuxNetwork(ctx context.Context) error {
+	if IsDockerRuntime() && !DockerCleanupNetworkOnExit() {
+		return nil
+	}
+	return cleanupManagedLinuxNetworkWithRunner(ctx, combinedOutputWithTimeout)
+}
+
+func cleanupManagedLinuxNetworkWithRunner(
+	ctx context.Context,
+	run func(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error),
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, _ = run(ctx, 5*time.Second, "nft", "delete", "table", "inet", "msf")
+	for _, family := range []struct {
+		showArgs []string
+		delBase  []string
+		routeDel []string
+	}{
+		{
+			showArgs: []string{"-N", "rule", "show"},
+			delBase:  []string{"rule", "del", "pref"},
+			routeDel: []string{"route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", "100"},
+		},
+		{
+			showArgs: []string{"-6", "-N", "rule", "show"},
+			delBase:  []string{"-6", "rule", "del", "pref"},
+			routeDel: []string{"-6", "route", "del", "local", "::/0", "dev", "lo", "table", "100"},
+		},
+	} {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if out, err := run(ctx, 3*time.Second, "ip", family.showArgs...); err == nil {
+			for _, prio := range managedPriorities(string(out)) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				args := append(append([]string{}, family.delBase...), prio)
+				_, _ = run(ctx, 5*time.Second, "ip", args...)
+			}
+		}
+		_, _ = run(ctx, 5*time.Second, "ip", family.routeDel...)
+	}
+	return nil
 }
 
 func (a *App) shouldCleanupDockerNetwork() bool {

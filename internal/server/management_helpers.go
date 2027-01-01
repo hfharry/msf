@@ -293,7 +293,7 @@ func (a *App) saveConfigFileWithHistory(rel, content, comment, username string) 
 		}
 		historyID, _ = res.LastInsertId()
 	}
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+	if err := atomicWriteFile(path, []byte(content), 0o644); err != nil {
 		return historyID, err
 	}
 	if isMihomoActiveConfigRel(rel) {
@@ -342,7 +342,14 @@ func (a *App) logPaths(service string) []string {
 		}
 	}
 	if spec, err := a.Services.spec(service); err == nil {
-		return []string{spec.Stdout, spec.Stderr}
+		paths := []string{spec.Stdout, spec.Stderr}
+		if service == "mosdns" {
+			paths = append(paths, filepath.Join(a.DataDir, "logs", "mosdns.log"))
+			if alt := filepath.Join(a.DataDir, "configs", "logs", "mosdns.log"); fileExists(alt) {
+				paths = append(paths, alt)
+			}
+		}
+		return paths
 	}
 	st := a.Services.Status(service)
 	if st.LogPath != "" {

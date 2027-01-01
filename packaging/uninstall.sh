@@ -90,7 +90,8 @@ if [ -f /etc/fnos-release ] || [ -f /etc/feiniu-release ] || [ -f /etc/fnOS-rele
   exit 1
 fi
 
-SERVICE_PATH="/etc/systemd/system/$SERVICE_NAME.service"
+SYSTEMD_UNIT_DIR="${MSF_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+SERVICE_PATH="$SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"
 BIN_DEST="$PREFIX/bin/$APP_NAME"
 
 if [ "$PURGE" = "1" ] && [ "$KEEP_DATA" = "1" ]; then
@@ -178,10 +179,28 @@ stop_owned_component_processes() {
   done
 }
 
+cleanup_managed_network() {
+  if command -v nft >/dev/null 2>&1; then
+    nft delete table inet msf 2>/dev/null || true
+  fi
+  if command -v ip >/dev/null 2>&1 && command -v awk >/dev/null 2>&1; then
+    for p in $(ip -N rule show 2>/dev/null | awk '$2=="from"&&$3=="all"&&$4=="fwmark"&&($5=="0x1"||$5=="1")&&($6=="lookup"||$6=="table")&&$7=="100"{sub(/:$/,"",$1);print $1}'); do
+      ip rule del pref "$p" 2>/dev/null || true
+    done
+    for p in $(ip -6 -N rule show 2>/dev/null | awk '$2=="from"&&$3=="all"&&$4=="fwmark"&&($5=="0x1"||$5=="1")&&($6=="lookup"||$6=="table")&&$7=="100"{sub(/:$/,"",$1);print $1}'); do
+      ip -6 rule del pref "$p" 2>/dev/null || true
+    done
+    ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
+    ip -6 route del local ::/0 dev lo table 100 2>/dev/null || true
+  fi
+}
+
 stop_pid_file "$DATA_DIR/data/mihomo.pid"
 stop_pid_file "$DATA_DIR/data/mosdns.pid"
+stop_pid_file "$DATA_DIR/data/cloudflare-redirect/cloudflare-redirect.pid"
 stop_owned_component_processes
 stop_pid_file "$DATA_DIR/msf.pid"
+cleanup_managed_network
 
 if command -v systemctl >/dev/null 2>&1 && [ -f "$SERVICE_PATH" ]; then
   systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Puzzle } from "lucide-react";
 import {
   DASHBOARD_LAYOUT_COMMAND_EVENT,
@@ -30,15 +30,20 @@ import {
 } from "./widgets/mosdns";
 import {
   MihomoConnectionStatsWidget,
-  MihomoGlobeWidget,
   MihomoLatencyWidget,
   MihomoProviderTrafficWidget,
   MihomoProxyGroupSelector,
   MihomoProxyGroupWidget,
   MihomoRuleHitsWidget,
-  MihomoTopologyWidget,
   MihomoTrafficWidget,
 } from "./widgets/mihomo";
+
+const MihomoGlobeWidget = lazy(() =>
+  import("./widgets/mihomo/MihomoGlobeWidget").then((m) => ({ default: m.MihomoGlobeWidget })),
+);
+const MihomoTopologyWidget = lazy(() =>
+  import("./widgets/mihomo/MihomoTopologyWidget").then((m) => ({ default: m.MihomoTopologyWidget })),
+);
 import {
   MihomoServiceWidget,
   MosdnsServiceWidget,
@@ -87,12 +92,20 @@ function storedPages<T extends string>(instance: DashboardWidgetInstance, allowe
 
 function ConnectedGlobeWidget({ size, editing }: { size: "m" | "l"; editing: boolean }) {
   const { connections } = useMihomoDashboardData();
-  return <MihomoGlobeWidget connections={connections} size={size} editing={editing} />;
+  return (
+    <Suspense fallback={<div className="h-full min-h-28" />}>
+      <MihomoGlobeWidget connections={connections} size={size} editing={editing} />
+    </Suspense>
+  );
 }
 
 function ConnectedTopologyWidget({ size, editing }: { size: "m" | "l"; editing: boolean }) {
   const { connections } = useMihomoDashboardData();
-  return <MihomoTopologyWidget connections={connections} size={size} editing={editing} />;
+  return (
+    <Suspense fallback={<div className="h-full min-h-28" />}>
+      <MihomoTopologyWidget connections={connections} size={size} editing={editing} />
+    </Suspense>
+  );
 }
 
 export function Dashboard() {

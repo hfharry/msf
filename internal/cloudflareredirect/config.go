@@ -334,14 +334,11 @@ func LoadState(dataDir string) (State, error) {
 func SaveState(dataDir string, st State) error {
 	st.UpdatedAt = time.Now()
 	path := StatePath(dataDir)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(b, '\n'), 0o644)
+	return writeFileAtomic(path, append(b, '\n'), 0o600)
 }
 
 func readPID(path string) int {

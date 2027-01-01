@@ -26,20 +26,35 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Check Go formatting
+      - name: Check whitespace, shell syntax, and Go formatting
         shell: bash
         run: |
           set -euo pipefail
+          git diff --check
+          sh -n packaging/install.sh packaging/uninstall.sh scripts/release/verify-linux-release-assets.sh
           unformatted="$(gofmt -l $(git ls-files '*.go'))"
           if [[ -n "$unformatted" ]]; then
             echo "$unformatted"
             exit 1
           fi
 
-      - name: Test and vet Go source
+      - name: Compliance and DNS fixture checks
+        shell: bash
         run: |
-          go test ./...
+          set -euo pipefail
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ripgrep
+          fi
+          bash scripts/compliance/audit-compliance.sh
+          python3 tests/fixtures/dns/test_fixture.py
+
+      - name: Vet and race-test Go source
+        run: |
           go vet ./...
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./...
 
       - name: Install and validate frontend
         run: |
@@ -54,11 +69,9 @@ jobs:
             internal/server/runtime_templates/network/chnroute_v4.txt \
             internal/server/runtime_templates/network/chnroute_v6.txt
 
-      - name: Cross-build supported targets
+      - name: Build and verify Linux tarball/systemd packages
         shell: bash
         run: |
           set -euo pipefail
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
-            GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go build ./...
-          done
+          make linux-release-assets VERSION=0.7.0-ci RELEASE_TAG=v0.7.0-ci
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./internal/cloudflareredirect

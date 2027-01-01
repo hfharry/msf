@@ -291,7 +291,8 @@ func (a *App) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.setSelfUpdateState("checking", "checking", 1, "正在检查最新版本", "", "info", "开始检查最新版本")
-	release, err := a.fetchLatestRelease("scoltzero", "msf")
+	repoOwner, repoName := effectiveGitHubRepo()
+	release, err := a.fetchLatestRelease(repoOwner, repoName)
 	if err != nil {
 		a.setSelfUpdateState("failed", "failed", 1, "检查更新失败", err.Error(), "error", "检查更新失败: "+err.Error())
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error(), "data": a.selfUpdateState()})
@@ -400,8 +401,26 @@ func (a *App) handleUpdateConfigPut(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": a.updateConfig()})
 }
 
+// DefaultGitHubRepo is the default owner/repo slug used for MSF self-update
+// lookups. Release builds inject hfharry/msf via -ldflags; bare `go test`
+// keeps scoltzero/msf unless overridden by MSF_GITHUB_REPO.
+var DefaultGitHubRepo = "scoltzero/msf"
+
+func effectiveGitHubRepo() (string, string) {
+	raw := strings.TrimSpace(os.Getenv("MSF_GITHUB_REPO"))
+	if raw == "" {
+		raw = strings.TrimSpace(DefaultGitHubRepo)
+	}
+	parts := strings.Split(strings.Trim(raw, "/"), "/")
+	if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
+		return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	}
+	return "scoltzero", "msf"
+}
+
 func (a *App) handleUpdateReleases(w http.ResponseWriter, r *http.Request) {
-	releases, err := a.fetchReleases("scoltzero", "msf")
+	repoOwner, repoName := effectiveGitHubRepo()
+	releases, err := a.fetchReleases(repoOwner, repoName)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error(), "data": []any{}})
 		return
@@ -424,7 +443,8 @@ func (a *App) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
 	asset := componentDownloadAsset{URL: rawURL, Digest: expectedDigest, VerificationSource: componentVerificationSourceGitHubAssetDigest}
 	if rawURL == "" || digestErr != nil {
 		a.setSelfUpdateState("checking", "checking", 1, "正在通过 GitHub 获取可信发布信息", "", "info", "下载前获取可信发布信息")
-		release, err := a.fetchLatestRelease("scoltzero", "msf")
+		repoOwner, repoName := effectiveGitHubRepo()
+		release, err := a.fetchLatestRelease(repoOwner, repoName)
 		if err != nil {
 			a.setSelfUpdateState("failed", "failed", 1, "获取发布信息失败", err.Error(), "error", "获取发布信息失败: "+err.Error())
 			writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error(), "data": a.selfUpdateState()})
@@ -759,10 +779,6 @@ func (a *App) handleComponentUpdateRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_component", "unknown component")
 		return
 	}
-	if component == "mihomo" {
-		a.configApplyMu.Lock()
-		defer a.configApplyMu.Unlock()
-	}
 	now := time.Now()
 	state := a.componentUpdateState(component)
 	latestVersion := componentStateString(state, "latest_version")
@@ -791,7 +807,21 @@ func (a *App) handleComponentUpdateRun(w http.ResponseWriter, r *http.Request) {
 	if downloadURL == "" {
 		downloadURL = a.componentDownloadURL(component)
 	}
+	if component == "mihomo" {
+		a.configApplyMu.Lock()
+		defer a.configApplyMu.Unlock()
+	}
 	wasRunning := component != "zashboard" && component != "ui" && a.Services.Status(component).Running
+	targetBin := a.componentTarget(component)
+	prevBin := ""
+	if (component == "mosdns" || component == "mihomo") && targetBin != "" && fileExists(targetBin) {
+		prevBin = targetBin + ".prev"
+		if err := copyFile(targetBin, prevBin, 0o755); err != nil {
+			prevBin = ""
+		} else {
+			defer os.Remove(prevBin)
+		}
+	}
 	_, _ = a.DB.Exec(`insert into component_update_info(component,current_version,latest_version,has_update,download_url,download_digest,verified_digest,verified,verification_source,release_body,status,progress,error_message,created_at,updated_at)
 		values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		on conflict(component) do update set current_version=excluded.current_version,latest_version=excluded.latest_version,download_url=excluded.download_url,download_digest=excluded.download_digest,verified_digest='',verified=false,verification_source=excluded.verification_source,release_body=excluded.release_body,status='running',progress=5,error_message='',updated_at=excluded.updated_at`,
@@ -822,8 +852,15 @@ func (a *App) handleComponentUpdateRun(w http.ResponseWriter, r *http.Request) {
 	restarted := false
 	if wasRunning {
 		if _, err := a.Services.Restart(r.Context(), component); err != nil {
-			_, _ = a.DB.Exec(`update component_update_info set status='failed', progress=100, error_message=?, updated_at=? where component=?`, "installed but restart failed: "+err.Error(), nowString(), component)
-			writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": "installed but restart failed: " + err.Error(), "data": a.componentUpdateState(component)})
+			if prevBin != "" && fileExists(prevBin) {
+				_ = copyFile(prevBin, targetBin, 0o755)
+				rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+				_, _ = a.Services.Restart(rbCtx, component)
+				rbCancel()
+			}
+			msg := "installed but restart failed; restored previous binary: " + err.Error()
+			_, _ = a.DB.Exec(`update component_update_info set status='failed', progress=100, error_message=?, updated_at=? where component=?`, msg, nowString(), component)
+			writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": msg, "data": a.componentUpdateState(component)})
 			return
 		}
 		restarted = true

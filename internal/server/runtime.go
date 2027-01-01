@@ -42,25 +42,33 @@ func (a *App) RestoreConfiguredRuntime(ctx context.Context) RuntimeRestoreReport
 		report.Errors = append(report.Errors, "initialized setup config is missing")
 		return report
 	}
+	// Acquire configApplyMu inside networkRuntimeMu (preserving strict lock
+	// order: networkRuntimeMu -> configApplyMu -> nftMu) while migrating and
+	// repairing generated configs.
+	a.configApplyMu.Lock()
 	// Read authoritative provider fields before any network compatibility repair
 	// can regenerate the config from an older setup snapshot.
 	a.applyMihomoProviderFieldsFromEffectiveConfig(&cfg)
 	if err := a.migrateLegacyMosDNSConfig(); err != nil {
+		a.configApplyMu.Unlock()
 		report.Errors = append(report.Errors, "failed to migrate legacy MosDNS entries: "+err.Error())
 		return report
 	}
 	migrated, err := a.migrateSetupProxyModeForRuntime(&cfg)
 	if err != nil {
+		a.configApplyMu.Unlock()
 		report.Errors = append(report.Errors, err.Error())
 		return report
 	}
 	if migrated && a.mihomoConfigMode() != "custom" {
 		if err := a.writeGeneratedConfigs(cfg); err != nil {
+			a.configApplyMu.Unlock()
 			report.Errors = append(report.Errors, "failed to regenerate migrated runtime config: "+err.Error())
 			return report
 		}
 	}
 	if err := validateSetupProxyMode(cfg); err != nil {
+		a.configApplyMu.Unlock()
 		report.Errors = append(report.Errors, err.Error())
 		return report
 	}
@@ -72,6 +80,7 @@ func (a *App) RestoreConfiguredRuntime(ctx context.Context) RuntimeRestoreReport
 		}
 		report.NFT = status
 		if err != nil {
+			a.configApplyMu.Unlock()
 			report.Errors = append(report.Errors, "failed to clear nftables for TUN mode: "+err.Error())
 			return report
 		}
@@ -79,6 +88,7 @@ func (a *App) RestoreConfiguredRuntime(ctx context.Context) RuntimeRestoreReport
 	// Custom Mihomo content is protected by target validation; repairGenerated
 	// may still refresh MSF-managed network and nftables artifacts around it.
 	if err := a.ensureProxyModeConsistency(cfg, true); err != nil {
+		a.configApplyMu.Unlock()
 		report.Errors = append(report.Errors, err.Error())
 		return report
 	}
@@ -86,6 +96,7 @@ func (a *App) RestoreConfiguredRuntime(ctx context.Context) RuntimeRestoreReport
 	if err := a.ensureSetupProviderArtifacts(cfg); err != nil {
 		report.Errors = append(report.Errors, "failed to sync setup providers: "+err.Error())
 	}
+	a.configApplyMu.Unlock()
 	a.backfillConfiguredRuntimeDesired()
 	a.setSetting(nftDesiredKey, boolSetting(shouldRestoreNFT(cfg)))
 	if err := a.validateProxyModeRuntimeState(cfg); err != nil {

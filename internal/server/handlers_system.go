@@ -40,25 +40,12 @@ func (a *App) handleMonitorNetwork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleMonitorHistory(w http.ResponseWriter, r *http.Request) {
-	mem := readMemInfo()
-	now := time.Now()
-	memUsed := uint64(0)
-	if mem["MemTotal"] >= mem["MemAvailable"] {
-		memUsed = mem["MemTotal"] - mem["MemAvailable"]
+	seconds := clampTelemetrySeconds(queryInt(r, "seconds", telemetryHistoryRetentionSeconds))
+	points := a.telemetry.systemHistoryMaps(seconds)
+	if len(points) == 0 {
+		points = []map[string]any{a.sampleLiveSystemHistoryPoint(time.Now())}
 	}
-	network := a.monitorNetworkSnapshot(now)
-	point := map[string]any{
-		"time":             now.Format(time.RFC3339),
-		"timestamp":        now.Unix(),
-		"cpu_percent":      sampleCPUPercent(),
-		"memory_percent":   percent(memUsed, mem["MemTotal"]),
-		"network":          network,
-		"download_speed":   network["download_speed"],
-		"upload_speed":     network["upload_speed"],
-		"connections":      network["connections"],
-		"connection_count": network["connection_count"],
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": []any{point}})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": points})
 }
 
 func (a *App) handleMonitorStats(w http.ResponseWriter, r *http.Request) {
@@ -626,7 +613,36 @@ func (a *App) clearNFT(ctx context.Context) (string, error) {
 	}
 	var output bytes.Buffer
 	ignoreNetworkCommandError(ctx, &output, 5*time.Second, "nft", "delete", "table", "inet", "msf")
-	runNetworkCommandsIgnoringErrors(ctx, &output, 5*time.Second, policyRouteClearCommands())
+	for _, family := range []struct {
+		showArgs []string
+		delBase  []string
+		routeDel []string
+	}{
+		{
+			showArgs: []string{"-N", "rule", "show"},
+			delBase:  []string{"ip", "rule", "del", "pref"},
+			routeDel: []string{"ip", "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", "100"},
+		},
+		{
+			showArgs: []string{"-6", "-N", "rule", "show"},
+			delBase:  []string{"ip", "-6", "rule", "del", "pref"},
+			routeDel: []string{"ip", "-6", "route", "del", "local", "::/0", "dev", "lo", "table", "100"},
+		},
+	} {
+		if err := ctx.Err(); err != nil {
+			return output.String(), err
+		}
+		if out, err := combinedOutputWithTimeout(ctx, 3*time.Second, "ip", family.showArgs...); err == nil {
+			for _, prio := range managedPriorities(string(out)) {
+				if err := ctx.Err(); err != nil {
+					return output.String(), err
+				}
+				args := append(append([]string{}, family.delBase...), prio)
+				ignoreNetworkCommandError(ctx, &output, 5*time.Second, args...)
+			}
+		}
+		ignoreNetworkCommandError(ctx, &output, 5*time.Second, family.routeDel...)
+	}
 	if err := ctx.Err(); err != nil {
 		return output.String(), err
 	}
@@ -637,18 +653,25 @@ func (a *App) clearNFT(ctx context.Context) (string, error) {
 }
 
 func managedNetworkStateResidual(ctx context.Context) []string {
+	return managedNetworkStateResidualWithRunner(ctx, combinedOutputWithTimeout)
+}
+
+func managedNetworkStateResidualWithRunner(
+	ctx context.Context,
+	run func(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error),
+) []string {
 	var residual []string
-	if _, err := combinedOutputWithTimeout(ctx, 3*time.Second, "nft", "list", "table", "inet", "msf"); err == nil {
+	if _, err := run(ctx, 3*time.Second, "nft", "list", "table", "inet", "msf"); err == nil {
 		residual = append(residual, "table inet msf")
 	}
 	for _, check := range []struct {
 		args []string
 		kind string
 	}{
-		{args: []string{"rule", "show"}, kind: "IPv4 fwmark rule"},
-		{args: []string{"-6", "rule", "show"}, kind: "IPv6 fwmark rule"},
+		{args: []string{"-N", "rule", "show"}, kind: "IPv4 fwmark rule"},
+		{args: []string{"-6", "-N", "rule", "show"}, kind: "IPv6 fwmark rule"},
 	} {
-		if out, err := combinedOutputWithTimeout(ctx, 3*time.Second, "ip", check.args...); err == nil && containsManagedPolicyRule(string(out)) {
+		if out, err := run(ctx, 3*time.Second, "ip", check.args...); err == nil && len(managedPriorities(string(out))) > 0 {
 			residual = append(residual, check.kind)
 		}
 	}
@@ -659,7 +682,7 @@ func managedNetworkStateResidual(ctx context.Context) []string {
 		{args: []string{"route", "show", "table", "100"}, kind: "IPv4 table 100 local route"},
 		{args: []string{"-6", "route", "show", "table", "100"}, kind: "IPv6 table 100 local route"},
 	} {
-		if out, err := combinedOutputWithTimeout(ctx, 3*time.Second, "ip", check.args...); err == nil && containsManagedLocalRoute(string(out)) {
+		if out, err := run(ctx, 3*time.Second, "ip", check.args...); err == nil && containsManagedLocalRoute(string(out)) {
 			residual = append(residual, check.kind)
 		}
 	}
@@ -667,24 +690,7 @@ func managedNetworkStateResidual(ctx context.Context) []string {
 }
 
 func containsManagedPolicyRule(output string) bool {
-	for _, line := range strings.Split(strings.ToLower(output), "\n") {
-		fields := strings.Fields(line)
-		hasMark := false
-		hasTable := false
-		for index := 0; index+1 < len(fields); index++ {
-			switch fields[index] {
-			case "fwmark":
-				mark := fields[index+1]
-				hasMark = mark == "1" || mark == "0x1" || strings.HasPrefix(mark, "0x1/")
-			case "lookup", "table":
-				hasTable = fields[index+1] == "100"
-			}
-		}
-		if hasMark && hasTable {
-			return true
-		}
-	}
-	return false
+	return len(managedPriorities(output)) > 0
 }
 
 func containsManagedLocalRoute(output string) bool {

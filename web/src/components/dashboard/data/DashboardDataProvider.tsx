@@ -17,7 +17,8 @@ import {
 
 const POLL_INTERVAL_MS = 3_000;
 const HISTORY_INTERVAL_MS = 30_000;
-const STREAM_RETRY_MS = 1_000;
+const STREAM_RETRY_MIN_MS = 1_000;
+const STREAM_RETRY_MAX_MS = 30_000;
 
 let sharedHistoryCache = EMPTY_SYSTEM_DASHBOARD_SNAPSHOT.history;
 
@@ -79,8 +80,8 @@ export function DashboardDataProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const refreshHistory = useCallback(async () => {
-    if (requestsRef.current.history || streamConnectedRef.current) return;
+  const refreshHistory = useCallback(async (force = false) => {
+    if (requestsRef.current.history || (!force && streamConnectedRef.current)) return;
     requestsRef.current.history = true;
     try {
       const payload = await api("/api/v1/monitor/history");
@@ -94,7 +95,7 @@ export function DashboardDataProvider({ children }: { children: ReactNode }) {
   }, [updateHistory]);
 
   const refresh = useCallback(async () => {
-    await Promise.all([refreshCore(), refreshServices(), refreshHistory()]);
+    await Promise.all([refreshCore(), refreshServices(), refreshHistory(true)]);
   }, [refreshCore, refreshHistory, refreshServices]);
 
   const runServiceAction = useCallback(async (serviceKey: string, action: "start" | "stop" | "restart") => {
@@ -128,17 +129,72 @@ export function DashboardDataProvider({ children }: { children: ReactNode }) {
     let stopped = false;
     let controller: AbortController | null = null;
     let retryTimer: number | null = null;
+    let retryDelay = STREAM_RETRY_MIN_MS;
+    let wakeRetry: (() => void) | null = null;
+
+    const waitRetry = (delayMs: number) =>
+      new Promise<void>((resolve) => {
+        const done = () => {
+          if (retryTimer !== null) {
+            window.clearTimeout(retryTimer);
+            retryTimer = null;
+          }
+          wakeRetry = null;
+          resolve();
+        };
+        wakeRetry = done;
+        retryTimer = window.setTimeout(done, delayMs);
+      });
+
+    const waitVisible = () =>
+      new Promise<void>((resolve) => {
+        if (document.visibilityState === "visible" || stopped) {
+          resolve();
+          return;
+        }
+        const onVisible = () => {
+          if (document.visibilityState === "visible" || stopped) {
+            document.removeEventListener("visibilitychange", onVisible);
+            wakeRetry = null;
+            resolve();
+          }
+        };
+        wakeRetry = () => {
+          document.removeEventListener("visibilitychange", onVisible);
+          wakeRetry = null;
+          resolve();
+        };
+        document.addEventListener("visibilitychange", onVisible);
+      });
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && wakeRetry) {
+        retryDelay = STREAM_RETRY_MIN_MS;
+        wakeRetry();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     const connect = async () => {
       while (!stopped) {
+        if (document.visibilityState === "hidden") {
+          await waitVisible();
+          if (stopped) return;
+        }
+        const token = getToken();
+        if (!token) return;
         controller = new AbortController();
         try {
-          const token = getToken();
           const response = await fetch("/api/v1/events/monitor", {
-            headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+            headers: { Authorization: `Bearer ${token}` },
             signal: controller.signal,
           });
+          if (response.status === 401 || response.status === 403) {
+            stopped = true;
+            return;
+          }
           if (!response.ok || !response.body) throw new Error(`monitor stream ${response.status}`);
+          retryDelay = STREAM_RETRY_MIN_MS;
           streamConnectedRef.current = true;
           if (mountedRef.current) setSnapshot((previous) => ({ ...previous, streamConnected: true }));
           const reader = response.body.getReader();
@@ -157,6 +213,7 @@ export function DashboardDataProvider({ children }: { children: ReactNode }) {
               })
               .filter((update) => update !== null);
             if (updates.length && mountedRef.current) {
+              retryDelay = STREAM_RETRY_MIN_MS;
               setSnapshot((previous) => {
                 const latest = updates[updates.length - 1]!;
                 const history = mergeSystemHistory(previous.history, updates.map((update) => update!.point));
@@ -180,14 +237,20 @@ export function DashboardDataProvider({ children }: { children: ReactNode }) {
           streamConnectedRef.current = false;
           if (mountedRef.current) setSnapshot((previous) => ({ ...previous, streamConnected: false }));
         }
-        if (!stopped) await new Promise<void>((resolve) => { retryTimer = window.setTimeout(resolve, STREAM_RETRY_MS); });
+        if (!stopped) {
+          const delay = retryDelay;
+          retryDelay = Math.min(STREAM_RETRY_MAX_MS, retryDelay * 2);
+          await waitRetry(delay);
+        }
       }
     };
     void connect();
     return () => {
       stopped = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       controller?.abort();
       if (retryTimer !== null) window.clearTimeout(retryTimer);
+      wakeRetry?.();
     };
   }, []);
 

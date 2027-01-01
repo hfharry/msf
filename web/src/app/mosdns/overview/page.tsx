@@ -24,10 +24,12 @@ import { SolidPlate } from "@/components/liquid-glass/SolidPlate";
 import { cn } from "@/lib/utils";
 import { apiData, apiList, formatBytes, formatPercent } from "@/lib/api";
 import { useApiPath } from "@/lib/use-api";
+import { resolveServiceStartingState } from "@/features/services/serviceStartingState";
 import { EChartCanvas, echarts, type EChartsOption } from "@/components/charts/EChartCanvas";
 import { TimeWindowSelector } from "@/components/charts/TimeWindowSelector";
 import { timestampMs, type TimeWindowSeconds } from "@/components/charts/timeSeries";
 import { namedTimeValue, nextStableScale, type StableScaleState } from "@/components/charts/chartStability";
+import { normalizeMosdnsTrendBuckets, sliceMosdnsTrendWindow } from "@/components/dashboard/widgets/mosdns/model";
 
 interface RuleRow {
   name: string;
@@ -635,10 +637,12 @@ export default function MosdnsOverviewPage() {
   const [insight, setInsight] = useState<"domains" | "clients" | "slow">("domains");
   const pageVisible = usePageVisible();
   const overview = useApiPath<any>("/api/v1/mosdns/overview", [], pageVisible ? 5000 : 0);
-  const queryLog = useApiPath<any>("/api/v1/mosdns/query-log?limit=250", [], pageVisible ? 1000 : 0);
+  const trendQuery = useApiPath<any>("/api/v1/mosdns/trend", [], pageVisible ? 1000 : 0);
+  const queryLog = useApiPath<any>("/api/v1/mosdns/query-log?limit=250", [], pageVisible ? 5000 : 0);
   const data = apiData<any>(overview.data, {});
   const queryData = apiData<any>(queryLog.data, {});
   const entries = apiList<any>(queryData, ["logs", "items", "data"]);
+  const backendBuckets = useMemo(() => normalizeMosdnsTrendBuckets(trendQuery.data), [trendQuery.data]);
   const audit = data.audit_stats || data.audit || {};
   const totalQueries = numberValue(data.query_count || audit.total_queries || entries.length);
   const avgDuration = numberValue(audit.average_duration_ms || data.stats?.average_duration_ms);
@@ -651,13 +655,17 @@ export default function MosdnsOverviewPage() {
   const runtime = useMemo(() => runtimeMetrics(data), [data]);
   const frozenTrendRef = useRef<{ range: number; trend?: QueryTrendData }>({ range: trendRange });
   const trend = useMemo(() => {
+    if (backendBuckets.length > 0) return { buckets: sliceMosdnsTrendWindow(backendBuckets, trendRange) };
     if (frozenTrendRef.current.range !== trendRange) frozenTrendRef.current = { range: trendRange };
     const next = freezeTrend(frozenTrendRef.current.trend, makeTrend(entries, trendRange));
     frozenTrendRef.current.trend = next;
     return next;
-  }, [entries, trendRange]);
-  const currentDuration = numberValue(entries[0]?.duration_ms || entries[0]?.elapsed_ms || entries[0]?.cost_ms || entries[0]?.ms || entries[0]?.duration || avgDuration);
-  const running = Boolean(data.running || data.status === "running");
+  }, [backendBuckets, entries, trendRange]);
+  const currentQueries = backendBuckets.length > 0 ? trend.buckets.reduce((sum, bucket) => sum + bucket.queries, 0) : entries.length;
+  const latestBucketDuration = [...trend.buckets].reverse().find((bucket) => bucket.queries > 0)?.durationMs;
+  const currentDuration = latestBucketDuration ?? numberValue(entries[0]?.duration_ms || entries[0]?.elapsed_ms || entries[0]?.cost_ms || entries[0]?.ms || entries[0]?.duration || avgDuration);
+  const serviceState = resolveServiceStartingState(data);
+  const running = serviceState.running;
   const insightViews: Array<{
     key: "domains" | "clients" | "slow";
     label: string;
@@ -681,8 +689,8 @@ export default function MosdnsOverviewPage() {
           description="DNS 服务运行状态与查询统计"
           actions={(
             <div className="gary-status-pill flex items-center gap-2">
-            <span className={cn("h-2 w-2 rounded-full", running ? "bg-green-500 animate-pulse" : "bg-gray-400")} />
-            <span className="text-sm text-muted-foreground">{running ? "运行中" : "已停止"}</span>
+            <span className={cn("h-2 w-2 rounded-full", serviceState.starting ? "bg-amber-500 animate-pulse" : running ? "bg-green-500 animate-pulse" : "bg-gray-400")} />
+            <span className="text-sm text-muted-foreground">{serviceState.label}</span>
             </div>
           )}
         />
@@ -695,7 +703,7 @@ export default function MosdnsOverviewPage() {
               title="查询趋势"
               right={
                 <div className="text-right text-xs text-muted-foreground space-y-0.5">
-                  <div>当前查询数 <span className="font-semibold text-foreground">{entries.length}</span></div>
+                  <div>当前查询数 <span className="font-semibold text-foreground">{currentQueries}</span></div>
                   <div>当前耗时 <span className="font-semibold text-foreground">{formatMs(currentDuration)}</span></div>
                 </div>
               }

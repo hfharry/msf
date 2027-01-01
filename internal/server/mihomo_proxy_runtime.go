@@ -105,7 +105,9 @@ func (a *App) applyMihomoConfigMutationWithRestart(ctx context.Context, includeM
 	if rollbackErr := a.restoreMihomoMutationSnapshot(snapshot); rollbackErr != nil {
 		return false, fmt.Errorf("restart failed: %v; rollback failed: %w", restartErr, rollbackErr)
 	}
-	_, recoveryErr := a.Services.Restart(ctx, "mihomo")
+	rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer rbCancel()
+	_, recoveryErr := a.Services.Restart(rbCtx, "mihomo")
 	if recoveryErr != nil {
 		return false, fmt.Errorf("restart failed: %v; old configuration restored but recovery restart failed: %w", restartErr, recoveryErr)
 	}

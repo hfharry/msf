@@ -1,15 +1,21 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { getAssistantStatus } from "@/features/assistant/api";
 import { useAuth } from "@/lib/auth";
-import { AssistantOrb } from "./orb/AssistantOrb";
-import { AssistantPanel } from "./AssistantPanel";
 import type { OrbRenderState } from "./orb/OrbRenderer";
 import "./assistant.css";
+
+const AssistantOrb = lazy(() =>
+  import("./orb/AssistantOrb").then((m) => ({ default: m.AssistantOrb })),
+);
+const AssistantPanel = lazy(() =>
+  import("./AssistantPanel").then((m) => ({ default: m.AssistantPanel })),
+);
 
 export function AssistantWidget() {
   const [enabled, setEnabled] = useState(false);
   const [orbEnabled, setOrbEnabled] = useState(false);
   const [open, setOpen] = useState(false);
+  const [hasOpened, setHasOpened] = useState(false);
   const [state, setState] = useState<OrbRenderState>("idle");
   const { user } = useAuth();
 
@@ -40,13 +46,17 @@ export function AssistantWidget() {
     };
   }, [user?.role]);
 
+  const handleOpen = useCallback(() => {
+    setHasOpened(true);
+    setOpen(true);
+  }, []);
   const handleStateChange = useCallback((next: OrbRenderState) => setState(next), []);
   if (!enabled) return null;
 
   return (
-    <>
-      {orbEnabled ? <AssistantOrb state={state} onClick={() => setOpen(true)} /> : null}
-      <AssistantPanel open={open} onClose={() => setOpen(false)} onStateChange={handleStateChange} />
-    </>
+    <Suspense fallback={null}>
+      {orbEnabled ? <AssistantOrb state={state} active={open} onClick={handleOpen} /> : null}
+      {hasOpened || open ? <AssistantPanel open={open} onClose={() => setOpen(false)} onStateChange={handleStateChange} /> : null}
+    </Suspense>
   );
 }

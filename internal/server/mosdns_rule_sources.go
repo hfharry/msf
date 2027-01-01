@@ -235,14 +235,12 @@ func (a *App) handleMosDNSRuleSourceDelete(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *App) handleMosDNSRuleSourceUpdate(w http.ResponseWriter, r *http.Request) {
-	a.configApplyMu.Lock()
-	defer a.configApplyMu.Unlock()
 	source, ok := a.findMosDNSRuleSource(r.PathValue("id"))
 	if !ok {
 		writeError(w, http.StatusNotFound, "not_found", "rule source not found")
 		return
 	}
-	updated, err := a.updateMosDNSRuleSource(source)
+	updated, err := a.updateMosDNSRuleSourceUnlocked(source)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error(), "data": source})
 		return
@@ -251,8 +249,6 @@ func (a *App) handleMosDNSRuleSourceUpdate(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *App) handleMosDNSRuleSourcesUpdateAll(w http.ResponseWriter, r *http.Request) {
-	a.configApplyMu.Lock()
-	defer a.configApplyMu.Unlock()
 	onlyEnabled := r.URL.Query().Get("all") != "true"
 	sources := a.filteredMosDNSRuleSources(r)
 	var updated []mosDNSRuleSource
@@ -261,7 +257,7 @@ func (a *App) handleMosDNSRuleSourcesUpdateAll(w http.ResponseWriter, r *http.Re
 		if onlyEnabled && !source.Enabled {
 			continue
 		}
-		next, err := a.updateMosDNSRuleSource(source)
+		next, err := a.updateMosDNSRuleSourceUnlocked(source)
 		if err != nil {
 			failures = append(failures, map[string]string{"id": source.ID, "name": source.Name, "error": err.Error()})
 			continue
@@ -269,6 +265,77 @@ func (a *App) handleMosDNSRuleSourcesUpdateAll(w http.ResponseWriter, r *http.Re
 		updated = append(updated, next)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": len(failures) == 0, "data": map[string]any{"updated": updated, "failures": failures}, "updated": updated, "failures": failures})
+}
+
+// updateMosDNSRuleSourceUnlocked downloads and compiles the remote artifact
+// without holding configApplyMu, then acquires configApplyMu solely for the
+// atomic swap and runtime reload.
+func (a *App) updateMosDNSRuleSourceUnlocked(source mosDNSRuleSource) (mosDNSRuleSource, error) {
+	if source.URL == "" {
+		return source, fmt.Errorf("rule source %s has empty url", source.ID)
+	}
+	localRel := source.LocalPath
+	if localRel == "" {
+		localRel = mosDNSRuleSourceLocalRel(source)
+	}
+	dst, err := a.safePath(localRel)
+	if err != nil {
+		return source, err
+	}
+	tmpDir := filepath.Join(a.DataDir, "data", "rule-source-downloads")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return source, err
+	}
+	tmpFile, err := os.CreateTemp(tmpDir, source.ID+"-*.download")
+	if err != nil {
+		return source, err
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmp)
+
+	if err := a.downloadFile(source.URL, tmp, nil); err != nil {
+		return source, err
+	}
+	ruleCount, err := prepareMosDNSRuleSourceArtifact(tmp, source.SourceType, source.Type)
+	if err != nil {
+		return source, err
+	}
+
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return source, err
+	}
+	if err := moveFile(tmp, dst); err != nil {
+		return source, err
+	}
+	source.LocalPath = localRel
+	source.LastUpdated = time.Now().Format(time.RFC3339)
+	source.FileSize = fileSize(dst)
+	if ruleCount > 0 {
+		source.RuleCount = ruleCount
+	} else if count, ok := countRuleFile(dst); ok || source.RuleCount == 0 {
+		source.RuleCount = count
+	}
+	if err := a.replaceMosDNSRuleSource(source); err != nil {
+		return source, err
+	}
+	runtimeSource, err := a.syncMosDNSRuleSourceRuntime(source, false)
+	if err != nil {
+		source.Warning = err.Error()
+		return source, err
+	}
+	if runtimeSource.ID != "" {
+		source = runtimeSource
+	}
+	next, _ := a.findMosDNSRuleSource(source.ID)
+	if next.ID != "" {
+		next.Warning = source.Warning
+		return next, nil
+	}
+	return source, nil
 }
 
 func (a *App) updateMosDNSRuleSource(source mosDNSRuleSource) (mosDNSRuleSource, error) {

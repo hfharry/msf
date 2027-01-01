@@ -98,9 +98,12 @@ func (a *App) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
+	bgDone := a.BackgroundContext().Done()
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-bgDone:
 			return
 		case <-ticker.C:
 			rows, cursor := readRows()
@@ -190,9 +193,12 @@ func (a *App) sseLoopNamed(w http.ResponseWriter, r *http.Request, interval time
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	bgDone := a.BackgroundContext().Done()
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-bgDone:
 			return
 		case <-ticker.C:
 			if !send(payload()) {

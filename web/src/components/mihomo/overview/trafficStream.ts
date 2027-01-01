@@ -27,16 +27,30 @@ export function useMihomoTrafficStream() {
     let socket: WebSocket | null = null;
     let reconnectTimer = 0;
     let stopped = false;
+    let retryDelay = 2000;
+    const maxRetryDelay = 30000;
+
+    const scheduleReconnect = () => {
+      if (stopped || document.visibilityState === "hidden") return;
+      if (!getToken()) return;
+      window.clearTimeout(reconnectTimer);
+      const delay = retryDelay;
+      retryDelay = Math.min(maxRetryDelay, retryDelay * 2);
+      reconnectTimer = window.setTimeout(connect, delay);
+    };
 
     const connect = () => {
-      if (stopped) return;
+      if (stopped || document.visibilityState === "hidden") return;
       const token = getToken();
       if (!token) return;
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const url = `${protocol}//${window.location.host}/api/v1/mihomo/controller/traffic?token=${encodeURIComponent(token)}`;
       socket = new WebSocket(url);
-      socket.onopen = () => setState((current) => ({ ...current, connected: true }));
+      socket.onopen = () => {
+        setState((current) => ({ ...current, connected: true }));
+      };
       socket.onmessage = (event) => {
+        retryDelay = 2000;
         try {
           const payload = JSON.parse(String(event.data)) as Record<string, unknown>;
           setState({
@@ -52,17 +66,30 @@ export function useMihomoTrafficStream() {
         }
       };
       socket.onerror = () => socket?.close();
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         socket = null;
         if (stopped) return;
         setState({ connected: false, sample: null });
-        reconnectTimer = window.setTimeout(connect, 2000);
+        if (event.code === 1008 || event.code === 4401 || event.code === 4403) {
+          stopped = true;
+          return;
+        }
+        scheduleReconnect();
       };
     };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && !stopped && !socket) {
+        retryDelay = 2000;
+        connect();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     connect();
     return () => {
       stopped = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearTimeout(reconnectTimer);
       socket?.close();
     };

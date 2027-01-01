@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -126,15 +127,35 @@ func (a *App) handleMihomoConfigRestoreDefault(w http.ResponseWriter, r *http.Re
 			MosDNSEnabled:     true,
 		}
 	}
+	prevMode := a.mihomoConfigMode()
+	prevApplied := a.setting(mihomoAppliedUserConfigKey, "")
+	wasRunning := a.Services.Status("mihomo").Running
+	snapshot, snapErr := a.captureMihomoMutationSnapshot(false)
+	if snapErr != nil {
+		writeError(w, http.StatusInternalServerError, "snapshot_failed", snapErr.Error())
+		return
+	}
 	if _, err := a.restoreMihomoGeneratedConfig(&cfg); err != nil {
+		_ = a.restoreMihomoMutationSnapshot(snapshot)
 		writeError(w, http.StatusBadRequest, "write_failed", err.Error())
 		return
 	}
 	a.setMihomoConfigMode("generated")
 	a.setSetting(mihomoAppliedUserConfigKey, "")
 	restarted := false
-	if !strings.EqualFold(r.URL.Query().Get("restart"), "false") {
-		_, _ = a.Services.Restart(r.Context(), "mihomo")
+	if !strings.EqualFold(r.URL.Query().Get("restart"), "false") && (wasRunning || a.Services.Status("mihomo").Installed) {
+		if _, err := a.Services.Restart(r.Context(), "mihomo"); err != nil {
+			_ = a.restoreMihomoMutationSnapshot(snapshot)
+			a.setMihomoConfigMode(prevMode)
+			a.setSetting(mihomoAppliedUserConfigKey, prevApplied)
+			if wasRunning {
+				rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+				_, _ = a.Services.Restart(rbCtx, "mihomo")
+				rbCancel()
+			}
+			writeError(w, http.StatusInternalServerError, "restart_failed", "mihomo restart failed; previous configuration restored: "+err.Error())
+			return
+		}
 		restarted = true
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

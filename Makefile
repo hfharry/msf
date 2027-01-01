@@ -1,11 +1,11 @@
-.PHONY: dev build frontend import-web package release-package release-assets checksums verify-release-source verify-release-assets unraid fnos test test-dns-fixture test-e2e-ipv6 audit-compliance macos-app-project macos-app-test macos-app-build macos-app-build-debug macos-app-build-release macos-app-build-release-assets macos-app-build-signed macos-app-verify macos-release-assets macos-release-assets-signed macos-app-open clean
+.PHONY: dev build frontend frontend-build import-web package package-nobuild release-package release-assets linux-release-assets linux-checksums checksums verify-release-source verify-release-assets verify-linux-release-assets unraid fnos test test-dns-fixture test-e2e-ipv6 audit-compliance macos-app-project macos-app-test macos-app-build macos-app-build-debug macos-app-build-release macos-app-build-release-assets macos-app-build-signed macos-app-verify macos-release-assets macos-release-assets-signed macos-app-open clean
 
 APP_NAME := msf
 DIST := dist
 WEB_EXPORT ?= msf_html_export.tar.gz
 VERSION ?= 0.1.0-dev
 UNRAID_VERSION ?= $(VERSION)
-GITHUB_REPO ?= scoltzero/msf
+GITHUB_REPO ?= hfharry/msf
 RELEASE_TAG ?= v$(VERSION)
 GOOS ?= linux
 GOARCH ?= amd64
@@ -33,10 +33,16 @@ LDFLAGS := -s -w \
 	-X main.buildTagCommit=$(TAG_COMMIT) \
 	-X main.buildSourceCommit=$(SOURCE_COMMIT) \
 	-X main.buildDirty=$(BUILD_DIRTY) \
-	-X main.buildTime=$(BUILD_TIME)
+	-X main.buildTime=$(BUILD_TIME) \
+	-X main.defaultGitHubRepoSlug=$(GITHUB_REPO) \
+	-X github.com/scoltzero/msf/internal/server.DefaultGitHubRepo=$(GITHUB_REPO)
 
 frontend:
 	cd web && npm ci && npm run build
+
+frontend-build:
+	@test -d web/node_modules || (cd web && npm ci)
+	cd web && npm run build
 
 import-web:
 	@tmp=$$(mktemp -d); \
@@ -55,7 +61,10 @@ import-web:
 
 build: package
 
-package: frontend
+package: frontend package-nobuild
+
+package-nobuild:
+	@test -f internal/server/web/dist/index.html || { echo "built web assets missing: run make frontend-build first" >&2; exit 1; }
 	mkdir -p $(DIST)
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -buildvcs=true -trimpath -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/msf
 	rm -rf $(PACKAGE_DIR)
@@ -63,11 +72,31 @@ package: frontend
 	cp $(BIN) $(PACKAGE_DIR)/$(APP_NAME)
 	cp packaging/install.sh packaging/uninstall.sh $(PACKAGE_DIR)/
 	cp packaging/systemd/$(APP_NAME).service $(PACKAGE_DIR)/systemd/
-	cp packaging/README-linux-amd64.md $(PACKAGE_DIR)/README.md
+	cp packaging/README-linux.md $(PACKAGE_DIR)/README.md
 	cp LICENSE THIRD_PARTY_NOTICES.md $(PACKAGE_DIR)/
 	chmod 0755 $(PACKAGE_DIR)/$(APP_NAME) $(PACKAGE_DIR)/install.sh $(PACKAGE_DIR)/uninstall.sh
 	cd $(PACKAGE_DIR) && if command -v sha256sum >/dev/null 2>&1; then find . -type f ! -name SHA256SUMS -print | LC_ALL=C sort | xargs sha256sum > SHA256SUMS; else find . -type f ! -name SHA256SUMS -print | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS; fi
 	cd $(DIST) && tar -czf $(APP_NAME)-$(GOOS)-$(GOARCH).tar.gz $(notdir $(PACKAGE_DIR))
+
+linux-checksums:
+	@if command -v sha256sum >/dev/null 2>&1; then \
+		for file in $(DIST)/msf-linux-amd64.tar.gz $(DIST)/msf-linux-arm64.tar.gz; do \
+			sha256sum "$$file" > "$$file.sha256"; \
+		done; \
+	else \
+		for file in $(DIST)/msf-linux-amd64.tar.gz $(DIST)/msf-linux-arm64.tar.gz; do \
+			shasum -a 256 "$$file" > "$$file.sha256"; \
+		done; \
+	fi
+
+verify-linux-release-assets:
+	scripts/release/verify-linux-release-assets.sh "$(VERSION)" "$(GIT_COMMIT)" "$(RELEASE_TAG)" "$(DIST)"
+
+linux-release-assets: frontend-build
+	$(MAKE) package-nobuild VERSION=$(VERSION) RELEASE_TAG=$(RELEASE_TAG) GITHUB_REPO=$(GITHUB_REPO) DIST=$(DIST) GOOS=linux GOARCH=amd64 BUILD_TIME=$(BUILD_TIME)
+	$(MAKE) package-nobuild VERSION=$(VERSION) RELEASE_TAG=$(RELEASE_TAG) GITHUB_REPO=$(GITHUB_REPO) DIST=$(DIST) GOOS=linux GOARCH=arm64 BUILD_TIME=$(BUILD_TIME)
+	$(MAKE) linux-checksums DIST=$(DIST)
+	$(MAKE) verify-linux-release-assets VERSION=$(VERSION) RELEASE_TAG=$(RELEASE_TAG) DIST=$(DIST)
 
 verify-release-source:
 	@test "$(VERSION)" != "0.1.0-dev" || { echo "VERSION must be set for a release build" >&2; exit 1; }
