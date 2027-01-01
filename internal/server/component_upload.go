@@ -20,6 +20,10 @@ import (
 const maxComponentUploadSize = 256 << 20
 
 func (a *App) handleComponentUpdateUpload(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	component := normalizeComponent(r.PathValue("component"))
 	if component == "" {
 		writeError(w, http.StatusBadRequest, "bad_component", "unknown component")

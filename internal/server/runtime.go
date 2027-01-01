@@ -181,6 +181,9 @@ func (a *App) backfillConfiguredRuntimeDesired() {
 	if a.setting(nftDesiredKey, "") == "" {
 		a.setSetting(nftDesiredKey, boolSetting(shouldRestoreNFT(cfg)))
 	}
+	if a.setting(setupActivatedSettingKey, "") == "" && len(a.setupMissingComponentsForConfig(cfg)) == 0 {
+		a.setSetting(setupActivatedSettingKey, "true")
+	}
 }
 
 func (a *App) latestSetupConfig() (SetupConfig, bool) {

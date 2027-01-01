@@ -343,6 +343,10 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleUpdateConfigPut(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	var raw map[string]any
 	if err := decodeJSON(r, &raw); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -429,6 +433,10 @@ func (a *App) handleUpdateReleases(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	if IsDockerRuntime() {
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": DockerUpdateDisabledReason(), "data": a.selfUpdateState()})
 		return
@@ -499,6 +507,10 @@ func (a *App) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	if IsDockerRuntime() {
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": DockerUpdateDisabledReason(), "data": a.selfUpdateState()})
 		return
@@ -774,6 +786,10 @@ func (a *App) handleComponentUpdateCheck(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *App) handleComponentUpdateRun(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	component := normalizeComponent(r.PathValue("component"))
 	if component == "" {
 		writeError(w, http.StatusBadRequest, "bad_component", "unknown component")
@@ -885,6 +901,10 @@ func (a *App) handleComponentUpdateConfig(w http.ResponseWriter, r *http.Request
 }
 
 func (a *App) handleComponentUpdateConfigPut(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	component := normalizeComponent(r.PathValue("component"))
 	var req struct {
 		AutoCheck     bool `json:"auto_check"`

@@ -889,7 +889,7 @@ func (a *App) renderMosDNSYAML(cfg SetupConfig) string {
   level: warn
   file: "%s"
 api:
-  http: "0.0.0.0:9099"
+  http: "127.0.0.1:9099"
 include:
   - "sub_config/switch.yaml"
   - "sub_config/forward_local.yaml"
@@ -1017,6 +1017,8 @@ func (a *App) migrateLegacyMosDNSConfig() error {
 	}
 	next = normalizeMosDNSInlinePriority(next)
 	next = removeMosDNSUnusedMainSplitLoopback(next)
+	next = strings.ReplaceAll(next, `http: "0.0.0.0:9099"`, `http: "127.0.0.1:9099"`)
+	next = strings.ReplaceAll(next, `http: 0.0.0.0:9099`, `http: "127.0.0.1:9099"`)
 	if next != content {
 		a.createConfigHistory("mosdns", rel, content, "auto backup before legacy MosDNS entry migration", "system")
 		if err := a.writeTextFile(rel, next); err != nil {

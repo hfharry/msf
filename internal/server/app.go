@@ -419,31 +419,40 @@ func requestMutatesState(r *http.Request) bool {
 	}
 }
 
+func (a *App) isSteadyStateActivated() bool {
+	return a.IsInitialized() && a.setting(setupActivatedSettingKey, "") == "true"
+}
+
 func (a *App) publicAPI(path string) bool {
-	public := []string{
+	alwaysPublic := []string{
 		"/api/v1/version",
 		"/api/v1/setup/check",
-		"/api/v1/setup/system-info",
-		"/api/v1/setup/network-interfaces",
-		"/api/v1/setup/privilege",
-		"/api/v1/setup/preflight",
-		"/api/v1/setup/initialize",
-		"/api/v1/setup/activate",
 		"/api/v1/setup/reset/status",
 		"/api/v1/auth/login",
 		"/api/v1/auth/refresh",
 		"/api/v1/license-activation/status",
 		"/api/v1/license-activation/hardware-fingerprint",
 	}
-	for _, p := range public {
+	for _, p := range alwaysPublic {
 		if path == p {
 			return true
 		}
 	}
-	if path == "/api/v1/system/dns-benchmark" {
+	if path == "/api/v1/setup/initialize" || path == "/api/v1/system/dns-benchmark" {
 		return !a.IsInitialized()
 	}
-	return strings.HasPrefix(path, "/api/v1/setup/download/")
+	switch path {
+	case "/api/v1/setup/system-info",
+		"/api/v1/setup/network-interfaces",
+		"/api/v1/setup/privilege",
+		"/api/v1/setup/preflight",
+		"/api/v1/setup/activate":
+		return !a.isSteadyStateActivated()
+	}
+	if strings.HasPrefix(path, "/api/v1/setup/download/") {
+		return !a.isSteadyStateActivated()
+	}
+	return false
 }
 
 func (a *App) registerRoutes(mux *http.ServeMux) {
