@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -127,12 +128,13 @@ func (a *App) backupConfigBeforeDelete(path, rel, username string) (int64, error
 		return 0, err
 	}
 	applied, _ := a.appliedMihomoUserConfigRel()
-	tx, err := a.DB.Begin()
-	if err != nil {
-		return 0, err
+	type fileBackup struct {
+		name    string
+		content string
 	}
-	defer tx.Rollback()
-	var historyID int64
+	// Perform all filesystem traversal and file reads BEFORE acquiring the
+	// SQLite write transaction so slow disk I/O never holds the DB lock.
+	var files []fileBackup
 	err = filepath.WalkDir(path, func(file string, entry os.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
@@ -149,14 +151,29 @@ func (a *App) backupConfigBeforeDelete(path, rel, username string) (int64, error
 		if err != nil {
 			return err
 		}
-		id, err := insertConfigHistory(tx, serviceFromPath(name), name, string(old), "auto backup before delete", username)
-		if !info.IsDir() {
-			historyID = id
-		}
-		return err
+		files = append(files, fileBackup{name: name, content: string(old)})
+		return nil
 	})
 	if err != nil {
 		return 0, err
+	}
+	if len(files) == 0 {
+		return 0, nil
+	}
+	tx, err := a.DB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var historyID int64
+	for _, f := range files {
+		id, err := insertConfigHistory(tx, serviceFromPath(f.name), f.name, f.content, "auto backup before delete", username)
+		if err != nil {
+			return 0, err
+		}
+		if !info.IsDir() {
+			historyID = id
+		}
 	}
 	return historyID, tx.Commit()
 }
@@ -363,6 +380,29 @@ func (a *App) handleConfigDownload(w http.ResponseWriter, r *http.Request) {
 	serveLocalFile(w, r, path)
 }
 
+func isBinaryOrBackupUpload(rel string, data []byte) bool {
+	lower := strings.ToLower(rel)
+	if strings.HasPrefix(lower, "backups/") {
+		return true
+	}
+	switch filepath.Ext(lower) {
+	case ".zip", ".gz", ".tgz", ".xz", ".bz2", ".bin", ".mmdb", ".dat", ".srs", ".mrs", ".db":
+		return true
+	}
+	return !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0
+}
+
+func (a *App) saveUploadedConfigBytes(rel, path string, data []byte, username string) (int64, error) {
+	if isBinaryOrBackupUpload(rel, data) {
+		perm := os.FileMode(0o644)
+		if strings.HasPrefix(strings.ToLower(rel), "backups/") {
+			perm = 0o600
+		}
+		return 0, atomicWriteFile(path, data, perm)
+	}
+	return a.saveConfigFileWithHistory(rel, string(data), "auto backup before upload", username)
+}
+
 func (a *App) handleConfigUpload(w http.ResponseWriter, r *http.Request) {
 	a.configApplyMu.Lock()
 	defer a.configApplyMu.Unlock()
@@ -402,7 +442,7 @@ func (a *App) handleConfigUpload(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "upload_failed", err.Error())
 			return
 		}
-		historyID, err := a.saveConfigFileWithHistory(rel, string(b), "auto backup before upload", currentUsername(r))
+		historyID, err := a.saveUploadedConfigBytes(rel, path, b, currentUsername(r))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "upload_failed", err.Error())
 			return
@@ -434,7 +474,7 @@ func (a *App) handleConfigUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "upload_failed", err.Error())
 		return
 	}
-	historyID, err := a.saveConfigFileWithHistory(rel, string(b), "auto backup before upload", currentUsername(r))
+	historyID, err := a.saveUploadedConfigBytes(rel, path, b, currentUsername(r))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "upload_failed", err.Error())
 		return
@@ -606,28 +646,19 @@ func (a *App) handleHistoryCompare(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleConfigBackup(w http.ResponseWriter, r *http.Request) {
 	a.configApplyMu.Lock()
 	defer a.configApplyMu.Unlock()
-	root := filepath.Join(a.DataDir, "configs")
-	b, err := zipDir(root)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "backup_failed", err.Error())
-		return
-	}
-	name := "configs-" + time.Now().Format("20060102-150405") + ".zip"
+	name := "backup-" + time.Now().Format("20060102-150405") + ".zip"
 	rel := filepath.ToSlash(filepath.Join("backups", name))
 	path, err := a.safePath(rel)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "path_error", err.Error())
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		writeError(w, http.StatusInternalServerError, "mkdir_failed", err.Error())
-		return
-	}
-	if err := os.WriteFile(path, b, 0644); err != nil {
+	size, err := a.createFullBackupArchive(r.Context(), path)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "backup_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"name": name, "path": rel, "size": len(b), "created_at": nowString()}})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"name": name, "path": rel, "size": size, "created_at": nowString()}})
 }
 
 func (a *App) handleConfigBackups(w http.ResponseWriter, r *http.Request) {
