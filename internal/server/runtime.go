@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"runtime"
 	"strings"
 )
@@ -52,6 +53,11 @@ func (a *App) RestoreConfiguredRuntime(ctx context.Context) RuntimeRestoreReport
 	if err := a.migrateLegacyMosDNSConfig(); err != nil {
 		a.configApplyMu.Unlock()
 		report.Errors = append(report.Errors, "failed to migrate legacy MosDNS entries: "+err.Error())
+		return report
+	}
+	if err := a.migrateLegacyGeneratedMihomoRoutingMark(cfg); err != nil {
+		a.configApplyMu.Unlock()
+		report.Errors = append(report.Errors, "failed to migrate legacy Mihomo routing-mark: "+err.Error())
 		return report
 	}
 	migrated, err := a.migrateSetupProxyModeForRuntime(&cfg)
@@ -211,6 +217,25 @@ func boolSetting(ok bool) string {
 		return "true"
 	}
 	return "false"
+}
+
+func (a *App) migrateLegacyGeneratedMihomoRoutingMark(cfg SetupConfig) error {
+	if a.mihomoConfigMode() == "custom" || isTUNProxyMode(cfg.LinuxProxyMode) {
+		return nil
+	}
+	content, err := a.readTextFile(mihomoActiveConfigRelPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	next := normalizeLegacyMihomoRuntimeRoutingMark(content)
+	if next == content {
+		return nil
+	}
+	a.createConfigHistory("mihomo", mihomoActiveConfigRelPath, content, "auto backup before routing-mark migration", "system")
+	return a.writeTextFile(mihomoActiveConfigRelPath, next)
 }
 
 func (a *App) ensureSetupProviderArtifacts(cfg SetupConfig) error {

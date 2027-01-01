@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -588,11 +589,13 @@ rules:
 %s`, selectedInterface(cfg.SelectedInterface), ipv6, transparentYAML, tunYAML, ipv6, normalizeMihomoFakeIPv4Range(cfg.FakeIPRangeV4), fakeIPv6RouteCIDR(cfg.FakeIPRangeV6), providerYAML)
 }
 
+const defaultMihomoRoutingMark = 255
+
 func renderMihomoTransparentProxyYAML(cfg SetupConfig) string {
 	if isTUNProxyMode(cfg.LinuxProxyMode) {
 		return ""
 	}
-	return "redir-port: 7877\ntproxy-port: 7896\nrouting-mark: 1"
+	return fmt.Sprintf("redir-port: 7877\ntproxy-port: 7896\nrouting-mark: %d", defaultMihomoRoutingMark)
 }
 
 func renderMihomoTunYAML(cfg SetupConfig) string {
@@ -603,6 +606,7 @@ func renderMihomoTunYAML(cfg SetupConfig) string {
 	b.WriteString(`tun:
   enable: true
   stack: system
+  mtu: 1500
 `)
 	if !IsMacOSRuntime() {
 		b.WriteString("  device: mihomo\n")
@@ -1117,6 +1121,25 @@ func (a *App) renderNetworkYAML(cfg SetupConfig) string {
 	return string(b)
 }
 
+func (a *App) mihomoCustomExtraBypassMark() int {
+	if a == nil {
+		return 0
+	}
+	raw, err := a.readTextFile(mihomoActiveConfigRelPath)
+	if err != nil {
+		return 0
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		return 0
+	}
+	mark := intMapValue(doc, "routing-mark", 0)
+	if mark > 1 && mark != defaultMihomoRoutingMark {
+		return mark
+	}
+	return 0
+}
+
 func (a *App) renderNFT(cfg SetupConfig) string {
 	ifaceSet := nftInterfaceSet(cfg.SelectedInterface)
 	// Domestic game UDP (miHoYo etc.) must not transit mihomo: its tunnel
@@ -1125,18 +1148,26 @@ func (a *App) renderNFT(cfg SetupConfig) string {
 	// China game traffic is direct anyway — bypass it at the kernel like
 	// DNS/NTP already are.  Ports are operator-tunable via this setting.
 	gameUDPBypass := a.gameUDPBypassPorts()
+	extraBypassRule := ""
+	if customMark := a.mihomoCustomExtraBypassMark(); customMark > 1 {
+		extraBypassRule = fmt.Sprintf("    meta mark 0x%x return\n", customMark)
+	}
+	nfprotoPrefix := ""
+	if !cfg.EnableIPv6 {
+		nfprotoPrefix = "meta nfproto ipv4 "
+	}
 	content := fmt.Sprintf(`#!/usr/sbin/nft -f
 table inet msf {
   set local_ipv4 {
     type ipv4_addr
     flags interval
-    elements = { 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }
   }
 
   set local_ipv6 {
     type ipv6_addr
     flags interval
-    elements = { ::ffff:0.0.0.0/96, 64:ff9b::/96, 100::/64, 2001::/32, 2001:10::/28, 2001:20::/28, 2001:db8::/32, 2002::/16, fc00::/7, fe80::/10 }
+    elements = { ::/128, ::1/128, ::ffff:0.0.0.0/96, 64:ff9b::/96, 100::/64, 2001::/32, 2001:10::/28, 2001:20::/28, 2001:db8::/32, 2002::/16, fc00::/7, fe80::/10, ff00::/8 }
   }
 
   set china_dns_ipv4 {
@@ -1164,13 +1195,13 @@ table inet msf {
   set china_udp_ipv4 {
     type ipv4_addr
     flags interval
-    elements = { %s }
+    auto-merge
   }
 
   set china_udp_ipv6 {
     type ipv6_addr
     flags interval
-    elements = { %s }
+    auto-merge
   }
 
   set fake_ipv4 {
@@ -1192,7 +1223,7 @@ table inet msf {
 
   chain nat-prerouting {
     type nat hook prerouting priority dstnat; policy accept;
-    fib daddr type { unspec, local, anycast, multicast } return
+    fib daddr type { unspec, local, anycast, broadcast, multicast } return
     ip daddr @local_ipv4 return
     ip6 daddr @local_ipv6 return
     ip daddr @china_dns_ipv4 return
@@ -1201,22 +1232,28 @@ table inet msf {
     udp dport { 53 } accept
     ip daddr @dns_ipv4 meta l4proto tcp redirect to :7877
     ip6 daddr @dns_ipv6 meta l4proto tcp redirect to :7877
-    iifname { %s } meta l4proto tcp redirect to :7877
+    %siifname { %s } meta l4proto tcp redirect to :7877
   }
 
   chain nat-output {
     type nat hook output priority filter; policy accept;
-    fib daddr type { unspec, local, anycast, multicast } return
+    meta mark 0xff return
+%s    fib daddr type { unspec, local, anycast, broadcast, multicast } return
     ip daddr @fake_ipv4 meta l4proto tcp redirect to :7877
     ip6 daddr @fake_ipv6 meta l4proto tcp redirect to :7877
   }
 
   chain proxy-tproxy {
-    fib daddr type { unspec, local, anycast, multicast } return
+    fib daddr type { unspec, local, anycast, broadcast, multicast } return
     ip daddr @local_ipv4 return
     ip6 daddr @local_ipv6 return
+    ip daddr @fake_ipv4 meta l4proto udp meta mark set 1 tproxy ip to :7896 accept
+    ip6 daddr @fake_ipv6 meta l4proto udp meta mark set 1 tproxy ip6 to :7896 accept
+    ip daddr @dns_ipv4 meta l4proto udp meta mark set 1 tproxy ip to :7896 accept
+    ip6 daddr @dns_ipv6 meta l4proto udp meta mark set 1 tproxy ip6 to :7896 accept
     ip daddr @china_dns_ipv4 return
     ip6 daddr @china_dns_ipv6 return
+    udp dport { 67, 68, 546, 547 } return
     udp dport { 123 } return
     udp dport { 53 } accept
     udp dport @game_udp_bypass return
@@ -1226,11 +1263,16 @@ table inet msf {
   }
 
   chain proxy-mark {
-    fib daddr type { unspec, local, anycast, multicast } return
+    fib daddr type { unspec, local, anycast, broadcast, multicast } return
     ip daddr @local_ipv4 return
     ip6 daddr @local_ipv6 return
+    ip daddr @fake_ipv4 meta l4proto udp meta mark set 1 accept
+    ip6 daddr @fake_ipv6 meta l4proto udp meta mark set 1 accept
+    ip daddr @dns_ipv4 meta l4proto udp meta mark set 1 accept
+    ip6 daddr @dns_ipv6 meta l4proto udp meta mark set 1 accept
     ip daddr @china_dns_ipv4 return
     ip6 daddr @china_dns_ipv6 return
+    udp dport { 67, 68, 546, 547 } return
     udp dport { 123 } return
     udp dport { 53 } accept
     udp dport @game_udp_bypass return
@@ -1241,18 +1283,30 @@ table inet msf {
 
   chain mangle-output {
     type route hook output priority mangle; policy accept;
-    meta l4proto udp skgid != 1 ct direction original goto proxy-mark
+    meta mark 0xff return
+%s    %smeta l4proto udp ct direction original goto proxy-mark
   }
 
   chain mangle-prerouting {
     type filter hook prerouting priority mangle; policy accept;
     ip daddr @dns_ipv4 meta l4proto udp ct direction original goto proxy-tproxy
     ip6 daddr @dns_ipv6 meta l4proto udp ct direction original goto proxy-tproxy
-    iifname { %s } meta l4proto udp ct direction original goto proxy-tproxy
+    %siifname { %s } meta l4proto udp ct direction original goto proxy-tproxy
+  }
+
+  chain mangle-forward {
+    type filter hook forward priority mangle; policy accept;
+    tcp flags syn tcp option maxseg size set rt mtu
   }
 }
-`, a.chinaUDPBypassElements(false), a.chinaUDPBypassElements(true),
-		fakeIPv4RouteCIDR(cfg.FakeIPRangeV4), fakeIPv6RouteCIDR(cfg.FakeIPRangeV6), gameUDPBypass, ifaceSet, ifaceSet)
+%s%s`,
+		fakeIPv4RouteCIDR(cfg.FakeIPRangeV4), fakeIPv6RouteCIDR(cfg.FakeIPRangeV6), gameUDPBypass,
+		nfprotoPrefix, ifaceSet,
+		extraBypassRule,
+		extraBypassRule, nfprotoPrefix,
+		nfprotoPrefix, ifaceSet,
+		a.chinaUDPBypassElementCommands("china_udp_ipv4", false),
+		a.chinaUDPBypassElementCommands("china_udp_ipv6", true))
 	if !a.chinaUDPBypassEnabled() {
 		content = removeNFTSetBlock(content, "china_udp_ipv4")
 		content = removeNFTSetBlock(content, "china_udp_ipv6")
@@ -1268,7 +1322,7 @@ table inet msf {
 	lines := strings.SplitAfter(content, "\n")
 	filtered := lines[:0]
 	for _, line := range lines {
-		if strings.Contains(line, "ip6 ") {
+		if strings.Contains(line, "ip6 ") || strings.Contains(line, "nfproto ipv6") {
 			continue
 		}
 		filtered = append(filtered, line)
@@ -1302,15 +1356,20 @@ func removeNFTSetBlock(content, name string) string {
 	lines := strings.SplitAfter(content, "\n")
 	out := make([]string, 0, len(lines))
 	skipping := false
+	elemPrefix := "add element inet msf " + name + " "
 	for _, line := range lines {
-		if !skipping && strings.TrimSpace(line) == "set "+name+" {" {
+		trimmed := strings.TrimSpace(line)
+		if !skipping && trimmed == "set "+name+" {" {
 			skipping = true
 			continue
 		}
 		if skipping {
-			if strings.TrimSpace(line) == "}" {
+			if trimmed == "}" {
 				skipping = false
 			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, elemPrefix) {
 			continue
 		}
 		out = append(out, line)
@@ -1384,11 +1443,78 @@ func (a *App) ensureChinaUDPBypassCache() {
 	a.setCachedChinaUDPBypass(a.setting("network.china_udp_bypass", ""))
 }
 
-// chinaUDPBypassElements renders the CN CIDR list for the nft interval set.
-// A runtime data file (refreshable via the component update channel) takes
-// precedence; the embedded snapshot is the fallback.  Every line is validated
-// — an operator-supplied file with garbage must never break nft.
-func (a *App) chinaUDPBypassElements(v6 bool) string {
+type nftPrefixRange struct {
+	prefix  netip.Prefix
+	startHi uint64
+	startLo uint64
+	endHi   uint64
+	endLo   uint64
+}
+
+func prefixToRange(p netip.Prefix) nftPrefixRange {
+	p = p.Masked()
+	bits := p.Bits()
+	if p.Addr().Is4() {
+		a4 := p.Addr().As4()
+		start := uint64(binary.BigEndian.Uint32(a4[:]))
+		var end uint64
+		if bits == 0 {
+			end = 0xFFFFFFFF
+		} else {
+			end = start | ((uint64(1) << (32 - bits)) - 1)
+		}
+		return nftPrefixRange{prefix: p, startLo: start, endLo: end}
+	}
+	a16 := p.Addr().As16()
+	startHi := binary.BigEndian.Uint64(a16[:8])
+	startLo := binary.BigEndian.Uint64(a16[8:])
+	var endHi, endLo uint64
+	switch {
+	case bits == 0:
+		endHi, endLo = ^uint64(0), ^uint64(0)
+	case bits < 64:
+		endHi = startHi | ((uint64(1) << (64 - bits)) - 1)
+		endLo = ^uint64(0)
+	case bits == 64:
+		endHi = startHi
+		endLo = ^uint64(0)
+	case bits < 128:
+		endHi = startHi
+		endLo = startLo | ((uint64(1) << (128 - bits)) - 1)
+	default:
+		endHi = startHi
+		endLo = startLo
+	}
+	return nftPrefixRange{prefix: p, startHi: startHi, startLo: startLo, endHi: endHi, endLo: endLo}
+}
+
+func cmpUint128(aHi, aLo, bHi, bLo uint64) int {
+	if aHi < bHi {
+		return -1
+	}
+	if aHi > bHi {
+		return 1
+	}
+	if aLo < bLo {
+		return -1
+	}
+	if aLo > bLo {
+		return 1
+	}
+	return 0
+}
+
+func isAdjacentUint128(endHi, endLo, nextStartHi, nextStartLo uint64) bool {
+	if endLo == ^uint64(0) {
+		return endHi < ^uint64(0) && endHi+1 == nextStartHi && nextStartLo == 0
+	}
+	return endHi == nextStartHi && endLo+1 == nextStartLo
+}
+
+// chinaUDPBypassRanges loads, masks, sorts, and deduplicates contained
+// sub-prefixes from the CN CIDR list (runtime file takes precedence over
+// embedded snapshot).
+func (a *App) chinaUDPBypassRanges(v6 bool) []nftPrefixRange {
 	rel := "network/chnroute_v4.txt"
 	runtimeRel := "configs/network/chnroute_v4.txt"
 	if v6 {
@@ -1402,30 +1528,75 @@ func (a *App) chinaUDPBypassElements(v6 bool) string {
 	if embedded, ok := runtimeTemplateText(rel); ok {
 		sources = append(sources, embedded)
 	}
-	prefixes := make([]string, 0, 8192)
-	seen := map[string]bool{}
+	raw := make([]nftPrefixRange, 0, 8192)
 	for _, source := range sources {
 		for _, line := range strings.Split(source, "\n") {
 			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") || seen[line] {
+			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			if prefix, err := netip.ParsePrefix(line); err != nil {
+			prefix, err := netip.ParsePrefix(line)
+			if err != nil {
 				continue
-			} else {
-				isV6 := prefix.Addr().Is6()
-				if isV6 != v6 {
-					continue
-				}
 			}
-			seen[line] = true
-			prefixes = append(prefixes, line)
+			if prefix.Addr().Is6() != v6 {
+				continue
+			}
+			raw = append(raw, prefixToRange(prefix))
 		}
-		if len(prefixes) > 0 {
+		if len(raw) > 0 {
 			break // first source that yields valid entries wins
 		}
 	}
-	return strings.Join(prefixes, ", ")
+	if len(raw) == 0 {
+		return nil
+	}
+	sort.Slice(raw, func(i, j int) bool {
+		if c := cmpUint128(raw[i].startHi, raw[i].startLo, raw[j].startHi, raw[j].startLo); c != 0 {
+			return c < 0
+		}
+		return raw[i].prefix.Bits() < raw[j].prefix.Bits()
+	})
+	kept := make([]nftPrefixRange, 0, len(raw))
+	for _, r := range raw {
+		if len(kept) > 0 {
+			prev := kept[len(kept)-1]
+			if cmpUint128(r.endHi, r.endLo, prev.endHi, prev.endLo) <= 0 {
+				continue
+			}
+		}
+		kept = append(kept, r)
+	}
+	return kept
+}
+
+// chinaUDPBypassElementCommands emits gap-aligned chunked `add element` lines
+// so large interval sets stay well below nftables' 64 KiB netlink attribute
+// limit (EMSGSIZE on Debian 12 nftables 1.0.6) without ever splitting adjacent
+// intervals across separate statements.
+func (a *App) chinaUDPBypassElementCommands(setName string, v6 bool) string {
+	ranges := a.chinaUDPBypassRanges(v6)
+	if len(ranges) == 0 {
+		return ""
+	}
+	const chunkTarget = 256
+	var out strings.Builder
+	chunk := make([]string, 0, chunkTarget+64)
+	for i, r := range ranges {
+		chunk = append(chunk, r.prefix.String())
+		isLast := i == len(ranges)-1
+		canSplit := isLast || (cmpUint128(r.endHi, r.endLo, ranges[i+1].startHi, ranges[i+1].startLo) < 0 &&
+			!isAdjacentUint128(r.endHi, r.endLo, ranges[i+1].startHi, ranges[i+1].startLo))
+		if isLast || (len(chunk) >= chunkTarget && canSplit) {
+			out.WriteString("add element inet msf ")
+			out.WriteString(setName)
+			out.WriteString(" { ")
+			out.WriteString(strings.Join(chunk, ", "))
+			out.WriteString(" }\n")
+			chunk = chunk[:0]
+		}
+	}
+	return out.String()
 }
 
 func (a *App) ensureMosDNSRuleFiles() error {

@@ -76,9 +76,10 @@ func (a *App) applyDockerHostTunRouteFixWithWait(wait time.Duration) {
 		log.Print("warning: docker host-tun route fix skipped rp_filter update: default interface not found")
 		return
 	}
-	path := fmt.Sprintf("/proc/sys/net/ipv4/conf/%s/rp_filter", iface)
-	if out, err := dockerHostTunCommand(ctx, "sh", "-c", `printf 0 > "$1"`, "sh", path); err != nil {
-		log.Printf("warning: docker host-tun route fix could not disable rp_filter on %s: %v: %s", iface, err, strings.TrimSpace(string(out)))
+	for _, path := range []string{"/proc/sys/net/ipv4/conf/all/rp_filter", fmt.Sprintf("/proc/sys/net/ipv4/conf/%s/rp_filter", iface)} {
+		if out, err := dockerHostTunCommand(ctx, "sh", "-c", `printf 0 > "$1"`, "sh", path); err != nil {
+			log.Printf("warning: docker host-tun route fix could not disable rp_filter at %s: %v: %s", path, err, strings.TrimSpace(string(out)))
+		}
 	}
 }
 
