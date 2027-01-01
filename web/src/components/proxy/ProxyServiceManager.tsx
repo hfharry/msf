@@ -33,12 +33,10 @@ function displayUptime(value: unknown) {
 }
 
 export function ProxyServiceManager() {
-  const [engine, setEngine] = useState<Engine>("mihomo");
   const [busy, setBusy] = useState("");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const mihomo = useApiPath<any>("/api/v1/mihomo/status", [], 3000);
-  const singbox = useApiPath<any>("/api/v1/singbox/status", [], 5000);
-  const current = engine === "mihomo" ? normalizeStatus(mihomo.data) : normalizeStatus(singbox.data);
+  const current = normalizeStatus(mihomo.data);
   const currentStatus = String(current.status ?? "").toLowerCase();
   const starting = currentStatus === "starting";
   const running = !starting && Boolean(current.running || currentStatus === "running");
@@ -53,13 +51,12 @@ export function ProxyServiceManager() {
 
   const reload = () => {
     void mihomo.reload();
-    void singbox.reload();
   };
 
   const runAction = async (action: "start" | "stop" | "restart") => {
-    const service = engine === "mihomo" ? "mihomo" : "singbox";
+    const service = "mihomo";
     setBusy(action);
-    showToast(`${engine === "mihomo" ? "Mihomo" : "Sing-Box"} 正在${action === "start" ? "启动" : action === "stop" ? "停止" : "重启"}...`);
+    showToast(`Mihomo 正在${action === "start" ? "启动" : action === "stop" ? "停止" : "重启"}...`);
     try {
       const payload = await api<any>(`/api/v1/services/${service}/${action}?wait=1&timeout=5`, { method: "POST" });
       if (payload.success === false) throw new Error(payload.error || "服务操作失败");
@@ -81,27 +78,22 @@ export function ProxyServiceManager() {
         </div>
         <div>
           <h1 className="text-xl md:text-2xl font-bold leading-none text-foreground">代理服务管理</h1>
-          <p className="text-xs md:text-sm text-muted-foreground mt-0.5">Sing-Box / Mihomo 二选一管理</p>
+          <p className="text-xs md:text-sm text-muted-foreground mt-0.5">Mihomo 代理核心运行管理</p>
         </div>
       </div>
 
-      <div className="grid gap-3 md:grid-cols-2">
+      <div className="grid gap-3 md:grid-cols-1">
         {[
           { key: "mihomo" as Engine, label: "Mihomo", data: normalizeStatus(mihomo.data), icon: Zap },
-          { key: "singbox" as Engine, label: "Sing-Box", data: normalizeStatus(singbox.data), icon: TriangleAlert },
         ].map(({ key, label, data, icon: Icon }) => {
           const itemStatus = String(data.status ?? "").toLowerCase();
           const isStarting = itemStatus === "starting";
           const isRunning = !isStarting && Boolean(data.running || itemStatus === "running");
           const isInstalled = data.installed !== false;
           return (
-            <button
+            <div
               key={key}
-              onClick={() => setEngine(key)}
-              className={
-                "p-4 rounded-lg border-2 transition-all text-left relative overflow-hidden " +
-                (engine === key ? "border-primary bg-primary/5 shadow-md" : "border-border/50 hover:border-primary/50 hover:bg-accent/30")
-              }
+              className="p-4 rounded-lg border-2 transition-all text-left relative overflow-hidden border-primary bg-primary/5 shadow-md"
             >
               <div className="flex items-center justify-between mb-2">
                 <div className="flex items-center gap-2">
@@ -114,7 +106,7 @@ export function ProxyServiceManager() {
                 </div>
               </div>
               <div className="text-xs text-muted-foreground">{data.version || data.message || "等待状态刷新"}</div>
-            </button>
+            </div>
           );
         })}
       </div>
@@ -135,7 +127,7 @@ export function ProxyServiceManager() {
                 <InfoBit label="运行时间：" value={displayUptime(current.uptime ?? current.uptime_seconds)} />
                 <InfoBit label="PID：" value={String(current.pid || "-")} />
               </div>
-              <div className="text-xs text-muted-foreground font-mono truncate">{current.config_path || current.path || (engine === "mihomo" ? "configs/mihomo/config.yaml" : "configs/singbox/config.json")}</div>
+              <div className="text-xs text-muted-foreground font-mono truncate">{current.config_path || current.path || "configs/mihomo/config.yaml"}</div>
             </div>
             <div className="flex flex-wrap gap-2">
               <button
@@ -158,12 +150,6 @@ export function ProxyServiceManager() {
           </div>
         </div>
       </div>
-
-      {engine === "singbox" && (
-        <div className="rounded-xl border border-yellow-500/30 bg-yellow-500/10 p-4 text-sm text-yellow-800 dark:text-yellow-200">
-          {current.message || "Sing-Box 当前为兼容占位状态，后端暂未实现完整管理能力。"}
-        </div>
-      )}
     </div>
   );
 }

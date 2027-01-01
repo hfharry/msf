@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { EChartCanvas, echarts, type EChartsOption } from "@/components/charts/EChartCanvas";
+import { EChartCanvas, type EChartsOption } from "@/components/charts/EChartCanvas";
 import { latestTimestamp, timestampMs } from "@/components/charts/timeSeries";
 import { namedTimeValue, nextStableScale, type StableScaleState } from "@/components/charts/chartStability";
 
@@ -158,10 +158,17 @@ function baseOption(dark: boolean, start: number, end: number): EChartsOption {
 }
 
 function areaGradient(color: string, bottom: string) {
-  return new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-    { offset: 0, color },
-    { offset: 1, color: bottom },
-  ]);
+  return {
+    type: "linear" as const,
+    x: 0,
+    y: 0,
+    x2: 0,
+    y2: 1,
+    colorStops: [
+      { offset: 0, color },
+      { offset: 1, color: bottom },
+    ],
+  };
 }
 
 export function TrendChart({

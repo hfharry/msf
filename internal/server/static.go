@@ -50,6 +50,14 @@ func (a *App) registerStatic(mux *http.ServeMux) {
 				fileServer.ServeHTTP(w, r)
 				return
 			}
+			// Never serve index.html for missing versioned JS/CSS assets under
+			// /assets/: browsers fail ES module loading on text/html instead of
+			// triggering stale-chunk reload recovery on HTTP 404.
+			if strings.HasPrefix(rel, "assets/") {
+				w.Header().Set("Cache-Control", "no-store")
+				http.NotFound(w, r)
+				return
+			}
 		}
 		serveFrontendIndex(w, sub)
 	})

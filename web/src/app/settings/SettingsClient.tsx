@@ -122,6 +122,8 @@ interface InitConfigState {
 
 interface VersionInfo {
   version?: string;
+  boot_id?: string;
+  github_repo?: string;
   go_version?: string;
   platform?: string;
   build_time?: string;
@@ -1116,7 +1118,7 @@ function InitConfigEditor({
         </label>
         <div className="mt-3 space-y-1 text-sm leading-relaxed text-muted-foreground">
           <p>控制 MSF/Mihomo 的 IPv6 代理数据面，不会关闭主机、路由器或运营商提供的原生 IPv6。</p>
-          <p>开启会联动 Mihomo ipv6、dns.ipv6、FakeIPv6 捕获、NFT IPv6 规则、IPv6 policy route，以及 TUN/Docker IPv6 路由；关闭会卸载这些代理链路，但保留 FakeIPv6 前缀。</p>
+          <p>开启会联动 Mihomo ipv6、dns.ipv6、FakeIPv6 捕获、NFT IPv6 规则、IPv6 policy route，以及 TUN IPv6 路由；关闭会卸载这些代理链路，但保留 FakeIPv6 前缀。</p>
           <p>此项不等同于 MosDNS“屏蔽 AAAA”。关闭数据面但允许 AAAA 时，客户端可能通过原生 IPv6 绕过 Mihomo；请同时检查 MosDNS 的 AAAA 屏蔽及 IPv4/IPv6 优先设置。</p>
         </div>
         <div className="mt-4 overflow-hidden rounded-lg border border-border/70 text-sm">
@@ -1125,7 +1127,7 @@ function InitConfigEditor({
             <span>控制内容</span>
           </div>
           {[
-            ["启用 IPv6 数据面", "Mihomo、FakeIPv6、NFT、policy route、TUN/Docker IPv6 接管"],
+            ["启用 IPv6 数据面", "Mihomo、FakeIPv6、NFT、policy route、TUN IPv6 接管"],
             ["MosDNS 阻止 AAAA", "是否向客户端返回 AAAA"],
             ["客户端使用哪个 DNS", "AAAA 从 MSF/MosDNS 还是其他 DNS 获取"],
           ].map(([label, description], index) => (
@@ -2661,6 +2663,8 @@ function UpdateTab({
   const [coreSwitchError, setCoreSwitchError] = useState("");
   const [repoError, setRepoError] = useState("");
   const [restartPending, setRestartPending] = useState(false);
+  const preUpdateBootIdRef = useRef("");
+  const preUpdateVersionRef = useRef("");
   const restartRefreshTimer = useRef<number | null>(null);
   const restartRefreshAttempts = useRef(0);
   // Anonymous GitHub API quota is 60/h per IP; reusing a recent release list
@@ -2684,6 +2688,8 @@ function UpdateTab({
   const updateBusy = checking || updateAction !== "" || restartPending || isActiveUpdatePhase(activeUpdatePhase);
   const downloadingUpdate = updateAction === "downloading" || activeUpdatePhase === "connecting" || activeUpdatePhase === "downloading";
   const currentVersion = versionInfo.version || "";
+  const effectiveReleaseRepo = versionInfo.github_repo || RELEASE_REPO;
+  const effectiveReleaseRepoUrl = `https://github.com/${effectiveReleaseRepo}`;
   const latestVersion = latestRelease ? releaseTitle(latestRelease) : "";
   const hasUpdate = Boolean(latestVersion) && Boolean(displayUpdateStatus.has_update);
   const canInstallUpdate = !restartPending && Boolean(displayUpdateStatus.can_install || displayUpdateStatus.status === "downloaded");
@@ -2712,6 +2718,8 @@ function UpdateTab({
   }
 
   function markSelfUpdateRestarting() {
+    preUpdateBootIdRef.current = versionInfo.boot_id || "";
+    preUpdateVersionRef.current = versionInfo.version || "";
     setRestartPending(true);
     setRepoError("");
     setOptimisticUpdate(
@@ -2791,18 +2799,40 @@ function UpdateTab({
       Promise.all(["mosdns", "mihomo", "zashboard"].map((component) => api<any>(`/api/v1/component-updates/${component}/config`))),
     ]);
 
+    let nextVersion: VersionInfo | null = null;
     if (versionResult.status === "fulfilled") {
-      setVersionInfo(apiData<VersionInfo>(versionResult.value, {}));
+      nextVersion = apiData<VersionInfo>(versionResult.value, {});
+      setVersionInfo(nextVersion);
     } else {
       failures.push(errorMessage(versionResult.reason));
     }
 
     if (statusResult.status === "fulfilled") {
-      setUpdateStatus(apiData<UpdateStatus>(statusResult.value, {}));
+      const nextStatus = apiData<UpdateStatus>(statusResult.value, {});
+      setUpdateStatus(nextStatus);
       statusLoaded = true;
       if (restartPending || suppressRestartErrors) {
-        setRestartPending(false);
-        restartRefreshAttempts.current = 0;
+        const failed = nextStatus.status === "failed" || nextStatus.status === "error" || Boolean(nextStatus.error_message);
+        const prevBoot = preUpdateBootIdRef.current;
+        const prevVer = preUpdateVersionRef.current;
+        const bootChanged = Boolean(prevBoot && nextVersion?.boot_id && nextVersion.boot_id !== prevBoot);
+        const versionChanged = Boolean(prevVer && nextVersion?.version && nextVersion.version !== prevVer);
+        if (failed) {
+          setRestartPending(false);
+          restartRefreshAttempts.current = 0;
+        } else if (bootChanged || versionChanged || (!prevBoot && !prevVer)) {
+          setRestartPending(false);
+          restartRefreshAttempts.current = 0;
+          if (bootChanged || versionChanged) {
+            window.location.reload();
+          }
+        } else if (restartRefreshAttempts.current < 40) {
+          restartRefreshAttempts.current += 1;
+          scheduleRestartRefresh(1500);
+        } else {
+          setRestartPending(false);
+          restartRefreshAttempts.current = 0;
+        }
       }
     } else {
       failures.push(errorMessage(statusResult.reason));
@@ -3181,7 +3211,7 @@ function UpdateTab({
             <UpdateInfoTile label="Go 版本" value={versionInfo.go_version || "-"} />
             <UpdateInfoTile label="构建平台" value={versionInfo.platform || "-"} />
             <UpdateInfoTile label="构建时间" value={versionInfo.build_time || "-"} />
-            <UpdateInfoTile label="源仓库" value={RELEASE_REPO} />
+            <UpdateInfoTile label="源仓库" value={effectiveReleaseRepo} />
           </div>
         </Card>
 
@@ -3295,7 +3325,7 @@ function UpdateTab({
 
       <Card title="更新日志" Icon={FileText}>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span>来源: {RELEASE_REPO}</span>
+          <span>来源: {effectiveReleaseRepo}</span>
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -3306,7 +3336,7 @@ function UpdateTab({
               <RotateCcw className="h-3 w-3" />
               刷新列表
             </button>
-            <a href={`${RELEASE_REPO_URL}/releases`} target="_blank" rel="noreferrer" className="text-primary hover:underline">
+            <a href={`${effectiveReleaseRepoUrl}/releases`} target="_blank" rel="noreferrer" className="text-primary hover:underline">
               打开 GitHub Releases
             </a>
           </div>
@@ -3450,7 +3480,7 @@ function UpdateTab({
               <div>
                 <h3 className="font-bold text-foreground">版本 {releaseTitle(selectedRelease)} 变更日志</h3>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  发布于 {formatDateTime(selectedRelease.published_at)} · {RELEASE_REPO}
+                  发布于 {formatDateTime(selectedRelease.published_at)} · {effectiveReleaseRepo}
                 </p>
               </div>
               <button onClick={() => setReleaseModal(null)} className="rounded-lg p-2 text-muted-foreground hover:bg-muted hover:text-foreground">

@@ -50,6 +50,7 @@ type App struct {
 	DataDir     string
 	Version     string
 	Build       BuildInfo
+	BootID      string
 	ListenHost  string
 	ListenPort  int
 	ServiceName string
@@ -155,6 +156,7 @@ func New(opts Options) (*App, error) {
 		DataDir:               opts.DataDir,
 		Version:               opts.Version,
 		Build:                 opts.Build,
+		BootID:                randomHex(12),
 		ListenHost:            strings.TrimSpace(opts.ListenHost),
 		ListenPort:            opts.ListenPort,
 		ServiceName:           strings.TrimSpace(opts.ServiceName),
@@ -602,11 +604,18 @@ func (a *App) registerRoutes(mux *http.ServeMux) {
 	a.registerStatic(mux)
 }
 
+func (a *App) EffectiveGitHubRepo() string {
+	owner, repo := effectiveGitHubRepo()
+	return owner + "/" + repo
+}
+
 func (a *App) handleVersion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data": map[string]any{
 			"version":       a.Version,
+			"boot_id":       a.BootID,
+			"github_repo":   a.EffectiveGitHubRepo(),
 			"go_version":    runtime.Version(),
 			"platform":      runtime.GOOS + "/" + runtime.GOARCH,
 			"build_time":    a.Build.BuildTime,

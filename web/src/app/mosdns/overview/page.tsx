@@ -25,7 +25,7 @@ import { cn } from "@/lib/utils";
 import { apiData, apiList, formatBytes, formatPercent } from "@/lib/api";
 import { useApiPath } from "@/lib/use-api";
 import { resolveServiceStartingState } from "@/features/services/serviceStartingState";
-import { EChartCanvas, echarts, type EChartsOption } from "@/components/charts/EChartCanvas";
+import { EChartCanvas, type EChartsOption } from "@/components/charts/EChartCanvas";
 import { TimeWindowSelector } from "@/components/charts/TimeWindowSelector";
 import { timestampMs, type TimeWindowSeconds } from "@/components/charts/timeSeries";
 import { namedTimeValue, nextStableScale, type StableScaleState } from "@/components/charts/chartStability";
@@ -327,13 +327,13 @@ function QueryTrendChart({ trend, windowSeconds }: { trend: QueryTrendData; wind
       {
         id: "query-duration", type: "line", name: "当前耗时", yAxisIndex: 1, symbol: "none", smooth: 0.2, showSymbol: false,
         lineStyle: { width: 2.5, color: "oklch(60% 0.17 152)", cap: "round", join: "round" },
-        areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: "oklch(60% 0.17 152 / .18)" }, { offset: 1, color: "oklch(60% 0.17 152 / .02)" }]) },
+        areaStyle: { color: { type: "linear" as const, x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: "oklch(60% 0.17 152 / .18)" }, { offset: 1, color: "oklch(60% 0.17 152 / .02)" }] } },
         data: trend.buckets.map((bucket) => namedTimeValue(bucket.timestamp, bucket.durationMs)), emphasis: { disabled: true },
       },
       {
         id: "query-count", type: "line", name: "新增查询", yAxisIndex: 0, symbol: "none", smooth: 0.2, showSymbol: false,
         lineStyle: { width: 2.5, color: "oklch(60% 0.21 235)", cap: "round", join: "round" },
-        areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: "oklch(60% 0.21 235 / .24)" }, { offset: 1, color: "oklch(60% 0.21 235 / .03)" }]) },
+        areaStyle: { color: { type: "linear" as const, x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: "oklch(60% 0.21 235 / .24)" }, { offset: 1, color: "oklch(60% 0.21 235 / .03)" }] } },
         data: trend.buckets.map((bucket) => namedTimeValue(bucket.timestamp, bucket.queries)), emphasis: { disabled: true },
       },
     ],

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useSearchParams } from "react-router-dom";
 import { AlertCircle, Loader2, RefreshCw } from "lucide-react";
 import { useAuth } from "@/lib/auth";
@@ -50,6 +50,28 @@ function Splash() {
 }
 
 function InitializationFailure({ message, onRetry }: { message?: string | null; onRetry: () => void }) {
+  const [attempt, setAttempt] = useState(0);
+  const [secondsLeft, setSecondsLeft] = useState(2);
+  const retryRef = useRef(onRetry);
+  retryRef.current = onRetry;
+
+  useEffect(() => {
+    const delaySec = Math.min(15, 2 * Math.pow(2, Math.min(attempt, 3)));
+    setSecondsLeft(delaySec);
+    let remaining = delaySec;
+    const interval = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        window.clearInterval(interval);
+        setAttempt((n) => n + 1);
+        retryRef.current();
+      } else {
+        setSecondsLeft(remaining);
+      }
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [attempt]);
+
   return (
     <div className="gary-public-page grid min-h-screen place-items-center px-4 text-foreground">
       <div className="gary-scene bg-background" aria-hidden="true" />
@@ -63,13 +85,19 @@ function InitializationFailure({ message, onRetry }: { message?: string | null; 
             <p className="mt-2 text-sm leading-6 text-muted-foreground">
               {message || "初始化状态检查失败，请检查服务是否正常运行后重试。"}
             </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              服务重启期间会自动重连，{secondsLeft} 秒后自动重试…
+            </p>
             <button
               type="button"
-              onClick={onRetry}
+              onClick={() => {
+                setAttempt((n) => n + 1);
+                onRetry();
+              }}
               className="mt-4 inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90"
             >
               <RefreshCw className="h-4 w-4" />
-              重试
+              立即重试
             </button>
           </div>
         </div>

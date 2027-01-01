@@ -180,7 +180,7 @@ func run(args []string) error {
 		}
 		return printLogs(resolveInstalledDataDirOrDefault(*configDir, configExplicit, *serviceName), *serviceName, service, *lines)
 	case "doctor":
-		return runDoctor(resolveInstalledDataDirOrDefault(*configDir, configExplicit, *serviceName), *serviceName)
+		return runDoctor(resolveInstalledDataDirOrDefault(*configDir, configExplicit, *serviceName), *serviceName, *versionJSON)
 	case "update":
 		return updateRuntime(updateOptions{Repo: *repo, URL: *updateURL, SHA256: *updateSHA256, Prefix: *prefix, DataDir: *configDir, DataDirExplicit: configExplicit, Host: *host, HostExplicit: hostExplicit, Port: *port, PortExplicit: portExplicit, ServiceName: *serviceName})
 	case "service":
@@ -897,51 +897,35 @@ func printLogs(dataDir, serviceName, service string, lines int) error {
 	return nil
 }
 
-func runDoctor(dataDir, serviceName string) error {
-	fmt.Printf("msf doctor\n")
-	fmt.Printf("version: %s\n", version)
-	fmt.Printf("data: %s\n", dataDir)
-	fmt.Printf("root: %t\n", os.Geteuid() == 0)
-	if systemdUnitExists(serviceName) {
-		fmt.Printf("systemd %s: %s\n", serviceName, strings.TrimSpace(commandOutput("systemctl", "is-active", serviceName)))
-	} else {
-		fmt.Printf("systemd %s: not-installed\n", serviceName)
-	}
+func runDoctor(dataDir, serviceName string, asJSON bool) error {
 	app, err := server.New(serverOptions(dataDir))
 	if err != nil {
 		return err
 	}
 	defer app.Close()
-	for _, dir := range []string{"configs/mosdns", "configs/mihomo", "configs/network", "logs", "database", "data/binaries"} {
-		path := filepath.Join(dataDir, dir)
-		status := "ok"
-		if _, err := os.Stat(path); err != nil {
-			status = err.Error()
+	report := app.RunDoctorReport(context.Background(), serviceName)
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return err
 		}
-		fmt.Printf("dir %-24s %s\n", dir, status)
-	}
-	for _, st := range app.Services.List() {
-		status := st.Status
-		if !st.Installed {
-			status = "not-installed"
+	} else {
+		fmt.Printf("msf doctor\n")
+		fmt.Printf("version: %s (%s)\n", report.Version, report.Platform)
+		fmt.Printf("data: %s\n", report.DataDir)
+		fmt.Printf("mode: %s  web_port: %s  ipv6: %t  root: %t\n", report.ProxyMode, report.WebPort, report.EnableIPv6, report.Root)
+		for _, chk := range report.Checks {
+			if chk.Detail != "" {
+				fmt.Printf("[%-4s] %-22s %s (%s)\n", strings.ToUpper(chk.Status), chk.ID, chk.Summary, chk.Detail)
+			} else {
+				fmt.Printf("[%-4s] %-22s %s\n", strings.ToUpper(chk.Status), chk.ID, chk.Summary)
+			}
 		}
-		fmt.Printf("service %-8s %-13s pid=%d binary=%s\n", st.Name, status, st.PID, st.BinaryPath)
+		fmt.Printf("summary: ok=%t fail=%d warn=%d\n", report.OK, report.FailCount, report.WarnCount)
 	}
-	for _, item := range []struct {
-		Name string
-		Port string
-	}{
-		{"web", "7777"}, {"mihomo-controller", "9090"}, {"mosdns-api", "9099"}, {"dns", "53"},
-		{"http", "7890"}, {"socks", "7891"}, {"mixed", "7892"}, {"tproxy", "7896"}, {"redirect", "7877"},
-	} {
-		fmt.Printf("port %-18s :%-5s %s\n", item.Name, item.Port, portStatus(item.Port))
-	}
-	for _, name := range []string{"nft", "ip", "ss"} {
-		if commandExists(name) {
-			fmt.Printf("command %-8s ok\n", name)
-		} else {
-			fmt.Printf("command %-8s missing\n", name)
-		}
+	if !report.OK {
+		return fmt.Errorf("msf doctor detected %d failed check(s)", report.FailCount)
 	}
 	return nil
 }
