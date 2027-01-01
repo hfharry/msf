@@ -32,6 +32,7 @@ jobs:
           set -euo pipefail
           git diff --check
           sh -n packaging/install.sh packaging/uninstall.sh scripts/release/verify-linux-release-assets.sh
+          bash -n scripts/ci/linux-kernel-netns-smoke.sh
           unformatted="$(gofmt -l $(git ls-files '*.go'))"
           if [[ -n "$unformatted" ]]; then
             echo "$unformatted"
@@ -73,5 +74,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          make linux-release-assets VERSION=0.7.0-ci RELEASE_TAG=v0.7.0-ci
+          make linux-release-assets VERSION=0.7.1-ci RELEASE_TAG=v0.7.1-ci
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./internal/cloudflareredirect
+
+      - name: Run Linux kernel nftables atomic reload and netns smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v nft >/dev/null 2>&1 || ! command -v ip >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends nftables iproute2
+          fi
+          go test -c ./internal/server -o "$RUNNER_TEMP/server.test"
+          sudo MSF_TEST_NFT=1 "$RUNNER_TEMP/server.test" -test.run='^TestNFTAtomicReload$' -test.v
+          sudo bash scripts/ci/linux-kernel-netns-smoke.sh dist/msf-linux-amd64

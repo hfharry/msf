@@ -55,9 +55,18 @@ PY
     if [ "$COMMIT" != "unknown" ]; then
       printf '%s\n' "$metadata" | grep -F "vcs.revision=$COMMIT" >/dev/null || fail "$binary revision is not $COMMIT"
     fi
+    if [ "${VERIFY_CLEAN_VCS:-0}" = "1" ]; then
+      printf '%s\n' "$metadata" | grep -F "vcs.modified=false" >/dev/null || fail "$binary was built with vcs.modified!=false"
+    fi
   fi
   if [ "$(uname -s)" = "Linux" ]; then
-    if provenance="$("$binary" version --json 2>&1)"; then
+    host_arch=""
+    case "$(uname -m)" in
+      x86_64|amd64) host_arch="amd64" ;;
+      aarch64|arm64) host_arch="arm64" ;;
+    esac
+    if [ "$expected_arch" = "$host_arch" ]; then
+      provenance="$("$binary" version --json 2>&1)" || fail "$binary version --json failed on native $host_arch: $provenance"
       python3 - "$provenance" "$VERSION" "$COMMIT" "$TAG" <<'PY' || fail "$binary embedded provenance mismatch"
 import json
 import sys
