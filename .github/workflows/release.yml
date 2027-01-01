@@ -90,7 +90,7 @@ jobs:
 
       - name: Build and verify Linux tarball/systemd assets
         run: |
-          make verify-release-source linux-release-assets \
+          VERIFY_CLEAN_VCS=1 make verify-release-source linux-release-assets \
             VERSION=${{ needs.source.outputs.version }} \
             RELEASE_TAG=${{ needs.source.outputs.tag }} \
             GITHUB_REPO=${{ github.repository }} \
@@ -112,7 +112,16 @@ jobs:
         run: |
           set -euo pipefail
           for binary in dist/msf-linux-amd64 dist/msf-linux-arm64; do
-            sudo -E unshare --net -- scripts/release/smoke-factory-reset.sh "$binary"
+            ov="$(mktemp -d)"
+            mkdir -p "$ov/up" "$ov/work"
+            sudo -E unshare --mount --net --propagation private -- bash -c '
+              set -euo pipefail
+              mount -t overlay overlay -o "lowerdir=/etc,upperdir=$2/up,workdir=$2/work" /etc
+              rm -f /etc/resolv.conf
+              printf "nameserver 127.0.0.53\n" > /etc/resolv.conf
+              exec scripts/release/smoke-factory-reset.sh "$1"
+            ' _ "$binary" "$ov"
+            sudo rm -rf "$ov"
           done
 
       - name: Upload Linux tarball/systemd assets
@@ -171,8 +180,41 @@ jobs:
           sha256sum -c \
             dist/msf-linux-amd64.tar.gz.sha256 \
             dist/msf-linux-arm64.tar.gz.sha256
+          prerelease_args=()
+          if [[ "${{ needs.source.outputs.tag }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+            prerelease_args+=(--prerelease)
+          fi
           gh release create "${{ needs.source.outputs.tag }}" \
             --verify-tag \
             --title "${{ needs.source.outputs.tag }}" \
             --notes-file "$notes_file" \
+            "${prerelease_args[@]}" \
             "${assets[@]}"
+
+          amd64_sha="$(awk 'NR == 1 { print $1 }' dist/msf-linux-amd64.tar.gz.sha256)"
+          arm64_sha="$(awk 'NR == 1 { print $1 }' dist/msf-linux-arm64.tar.gz.sha256)"
+          verified=0
+          for _ in 1 2 3 4 5 6; do
+            release_json="$(gh api "repos/${{ github.repository }}/releases/tags/${{ needs.source.outputs.tag }}")"
+            if python3 - "$release_json" "$amd64_sha" "$arm64_sha" <<'PY'
+import json, sys
+rel = json.loads(sys.argv[1])
+expected = {
+    "msf-linux-amd64.tar.gz": "sha256:" + sys.argv[2].lower(),
+    "msf-linux-arm64.tar.gz": "sha256:" + sys.argv[3].lower(),
+}
+actual = {a.get("name"): str(a.get("digest") or "").lower() for a in rel.get("assets", [])}
+for name, want in expected.items():
+    if actual.get(name) != want:
+        raise SystemExit(1)
+PY
+            then
+              verified=1
+              break
+            fi
+            sleep 5
+          done
+          if [[ "$verified" -ne 1 ]]; then
+            echo "error: GitHub Release assets[].digest did not match published Linux tarballs" >&2
+            exit 1
+          fi
