@@ -53,6 +53,7 @@ var (
 	passwordResetReadSecret            = readPasswordFromTerminal
 	uninstallInputIsTerminal           = defaultInputIsTerminal
 	procRoot                           = "/proc"
+	githubReleaseAPIBase               = "https://api.github.com"
 )
 
 func main() {
@@ -97,6 +98,7 @@ func run(args []string) error {
 	versionJSON := fs.Bool("json", false, "print machine-readable JSON for the version command")
 	helpAll := fs.Bool("help-all", false, "print full help")
 	resetUsername := fs.String("user", "", "administrator username for password reset")
+	dryRun := fs.Bool("dry-run", false, "validate migrations on an isolated snapshot without modifying live data")
 	_ = fs.Parse(args)
 	configExplicit := false
 	hostExplicit := false
@@ -140,13 +142,17 @@ func run(args []string) error {
 		if *daemon {
 			log.Println("daemon mode is accepted for compatibility; running in foreground")
 		}
-		return serve(*configDir, *host, *port)
+		return serve(*configDir, *host, *port, *serviceName)
 	case "init", "migrate":
+		if *dryRun {
+			return server.MigrateDataDirDryRun(serverOptions(*configDir))
+		}
 		return server.MigrateDataDir(serverOptions(*configDir))
 	case "network-cleanup":
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		return server.CleanupManagedLinuxNetwork(ctx)
+		dataDir := resolveInstalledDataDirOrDefault(*configDir, configExplicit, *serviceName)
+		return server.CleanupManagedLinuxNetworkWithDataDir(ctx, dataDir)
 	case "reset-password":
 		dataDir := *configDir
 		if !configExplicit {
@@ -362,9 +368,13 @@ func applyDefaultGoMemoryLimit() {
 	debug.SetMemoryLimit(512 << 20)
 }
 
-func serve(dataDir, host string, port int) error {
+func serve(dataDir, host string, port int, serviceName string) error {
 	applyDefaultGoMemoryLimit()
-	app, err := server.New(serverOptions(dataDir))
+	opts := serverOptions(dataDir)
+	opts.ListenHost = host
+	opts.ListenPort = port
+	opts.ServiceName = serviceName
+	app, err := server.New(opts)
 	if err != nil {
 		return err
 	}
@@ -859,12 +869,6 @@ func printLogs(dataDir, serviceName, service string, lines int) error {
 		lines = 100
 	}
 	service = normalizeCLIService(service)
-	if service == "msf" && commandExists("journalctl") && systemdUnitExists(serviceName) {
-		cmd := exec.Command("journalctl", "-u", serviceName, "-n", strconv.Itoa(lines), "--no-pager")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		return cmd.Run()
-	}
 	paths := cliLogPaths(dataDir, service)
 	found := false
 	for _, path := range paths {
@@ -876,6 +880,16 @@ func printLogs(dataDir, serviceName, service string, lines int) error {
 		for _, line := range tailFile(path, lines) {
 			fmt.Println(line)
 		}
+	}
+	if service == "msf" && commandExists("journalctl") && systemdUnitExists(serviceName) {
+		fmt.Printf("==> systemd journal (%s) <==\n", serviceName)
+		cmd := exec.Command("journalctl", "-u", serviceName, "-n", strconv.Itoa(lines), "--no-pager")
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil && !found {
+			return err
+		}
+		return nil
 	}
 	if !found {
 		return fmt.Errorf("no log files found for %s", service)
@@ -986,6 +1000,9 @@ func uninstallRuntime(opts uninstallOptions) error {
 		_ = stopRuntime(opts.DataDir, true, opts.Timeout, true)
 	}
 	_ = stopOwnedRuntimeProcesses(opts.DataDir, opts.Timeout)
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = server.CleanupManagedLinuxNetworkWithDataDir(cleanupCtx, opts.DataDir)
+	cleanupCancel()
 
 	binDest := filepath.Join(opts.Prefix, "bin", "msf")
 	if err := os.Remove(binDest); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -1422,9 +1439,12 @@ func installSystemdService(opts serviceOptions) error {
 Description=msf service
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
+KillMode=mixed
 User=root
 WorkingDirectory=%s
 Environment=PATH=/usr/sbin:/sbin:/usr/bin:/bin
@@ -1723,27 +1743,56 @@ func extractTarGZ(archivePath, dest string) error {
 	}
 }
 
+func parseGitHubReleaseDownloadURL(rawURL string) (repo string, tag string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", "", false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host != "github.com" && host != "www.github.com" {
+		return "", "", false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) >= 6 && parts[2] == "releases" && parts[3] == "latest" && parts[4] == "download" {
+		return parts[0] + "/" + parts[1], "", true
+	}
+	if len(parts) >= 6 && parts[2] == "releases" && parts[3] == "download" {
+		return parts[0] + "/" + parts[1], parts[4], true
+	}
+	return "", "", false
+}
+
 func resolveExpectedUpdateSHA256(opts updateOptions, archiveName, tmpDir string, downloadApp *server.App, appErr error) (string, error) {
 	if raw := strings.TrimSpace(opts.SHA256); raw != "" {
 		return parseSHA256Digest(raw)
 	}
+	// Trust boundary: for GitHub release downloads, ONLY trust the official
+	// GitHub Release API assets[].digest (queried directly, never rewritten
+	// through an untrusted mirror accelerator) so a compromised mirror cannot
+	// forge both the tarball and its .sha256 sidecar.
+	if urlRepo, urlTag, isGH := parseGitHubReleaseDownloadURL(opts.URL); isGH {
+		repo := strings.TrimSpace(urlRepo)
+		if repo == "" {
+			repo = strings.TrimSpace(opts.Repo)
+		}
+		digest, err := fetchGitHubReleaseAssetSHA256(repo, urlTag, archiveName, downloadApp, appErr)
+		if err != nil {
+			return "", fmt.Errorf("cannot verify GitHub release sha256 digest for %s (pass --sha256 to override): %w", archiveName, err)
+		}
+		return digest, nil
+	}
+	// Explicit non-GitHub custom URL: fetch direct un-mirrored sidecar checksum.
 	sidecarURL := opts.URL + ".sha256"
 	sidecarPath := filepath.Join(tmpDir, archiveName+".sha256")
-	var dlErr error
-	if appErr == nil && downloadApp != nil {
-		dlErr = downloadApp.DownloadFile(sidecarURL, sidecarPath, nil)
-	} else {
-		dlErr = downloadFile(sidecarURL, sidecarPath)
-	}
-	if dlErr == nil {
-		if raw, err := os.ReadFile(sidecarPath); err == nil {
+	if err := downloadFile(sidecarURL, sidecarPath); err == nil {
+		if raw, readErr := os.ReadFile(sidecarPath); readErr == nil {
 			if digest, parseErr := parseSHA256Digest(string(raw)); parseErr == nil {
 				return digest, nil
 			}
 		}
 	}
 	if strings.TrimSpace(opts.Repo) != "" {
-		if digest, err := fetchGitHubReleaseAssetSHA256(opts.Repo, archiveName); err == nil {
+		if digest, err := fetchGitHubReleaseAssetSHA256(opts.Repo, "", archiveName, downloadApp, appErr); err == nil {
 			return digest, nil
 		}
 	}
@@ -1765,20 +1814,37 @@ func parseSHA256Digest(raw string) (string, error) {
 	return text, nil
 }
 
-func fetchGitHubReleaseAssetSHA256(repo, assetName string) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/"+strings.Trim(repo, "/")+"/releases/latest", nil)
+func fetchGitHubReleaseAssetSHA256(repo, tag, assetName string, downloadApp *server.App, appErr error) (string, error) {
+	apiBase := strings.TrimRight(strings.TrimSpace(githubReleaseAPIBase), "/")
+	if apiBase == "" {
+		apiBase = "https://api.github.com"
+	}
+	endpoint := apiBase + "/repos/" + strings.Trim(repo, "/") + "/releases/latest"
+	if strings.TrimSpace(tag) != "" {
+		endpoint = apiBase + "/repos/" + strings.Trim(repo, "/") + "/releases/tags/" + url.PathEscape(strings.TrimSpace(tag))
+	}
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "msf-updater")
 	client := &http.Client{Timeout: 15 * time.Second}
+	if appErr == nil && downloadApp != nil {
+		var cleanup func()
+		client, cleanup = downloadApp.DirectGitHubAPIHTTPClient(15 * time.Second)
+		defer cleanup()
+		if tok := downloadApp.SavedGitHubToken(); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return "", fmt.Errorf("github release api returned HTTP %d", resp.StatusCode)
 	}
 	var payload struct {

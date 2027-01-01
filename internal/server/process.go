@@ -215,6 +215,7 @@ func (sm *ServiceManager) startWithServiceLock(ctx context.Context, name string)
 	// Stop/Restart owns shutdown through PID files and process signals.
 	cmd := exec.CommandContext(context.Background(), spec.Binary, spec.Args...)
 	cmd.Dir = spec.Dir
+	cmd.Env = childServiceEnv(os.Environ())
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if runtime.GOOS != "windows" {
@@ -468,10 +469,10 @@ func (sm *ServiceManager) StopAll(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown prevents pending crash-recovery loops and concurrent API calls from
-// starting new children while the parent process exits. StopAll remains
-// reusable by factory-reset flows that intentionally restart services later.
-func (sm *ServiceManager) Shutdown(ctx context.Context) error {
+// MarkShuttingDown immediately flips shuttingDown and cancels pending restarts
+// and startup probes as soon as SIGTERM arrives, preventing false crash-restart
+// timers during the HTTP drain window before ShutdownRuntime stops children.
+func (sm *ServiceManager) MarkShuttingDown() {
 	sm.mu.Lock()
 	sm.shuttingDown = true
 	for name := range sm.restartTimers {
@@ -481,6 +482,13 @@ func (sm *ServiceManager) Shutdown(ctx context.Context) error {
 		sm.cancelLaunchLocked(name)
 	}
 	sm.mu.Unlock()
+}
+
+// Shutdown prevents pending crash-recovery loops and concurrent API calls from
+// starting new children while the parent process exits. StopAll remains
+// reusable by factory-reset flows that intentionally restart services later.
+func (sm *ServiceManager) Shutdown(ctx context.Context) error {
+	sm.MarkShuttingDown()
 	return sm.StopAll(ctx)
 }
 
@@ -494,9 +502,30 @@ func (sm *ServiceManager) StartEnabled(ctx context.Context) []string {
 			msg := fmt.Sprintf("failed to restore %s service: %v", name, err)
 			log.Print(msg)
 			errs = append(errs, msg)
+			// Pre-cmd.Start failures have no cmd.Wait goroutine; schedule a
+			// backoff retry so transient startup blockers self-heal.
+			sm.mu.Lock()
+			if !sm.shuttingDown && sm.app.setting(serviceDesiredKey(name), "") == "true" {
+				sm.scheduleRestartLocked(name)
+			}
+			sm.mu.Unlock()
 		}
 	}
 	return errs
+}
+
+func childServiceEnv(base []string) []string {
+	if runtime.GOOS != "linux" {
+		return base
+	}
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "GOMEMLIMIT=") {
+			return base
+		}
+	}
+	out := make([]string, len(base), len(base)+1)
+	copy(out, base)
+	return append(out, "GOMEMLIMIT=384MiB")
 }
 
 // A failed launch and an exit just beyond the startup window share one
@@ -534,6 +563,7 @@ func (sm *ServiceManager) scheduleRestartLocked(name string) {
 			})
 			return
 		}
+		sm.app.afterServiceAutoRestart(name)
 		sm.app.LogInfo("server/process.go", "子服务意外退出后已自动重启", map[string]any{
 			"service": name, "waited": delay.String(),
 		})

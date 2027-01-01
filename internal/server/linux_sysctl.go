@@ -211,11 +211,11 @@ func inspectLinuxGatewaySysctls(cfg SetupConfig) map[string]any {
 		return v
 	}
 	values := map[string]string{
-		"net.ipv4.ip_forward":             readOrEmpty("net/ipv4/ip_forward"),
-		"net.ipv4.conf.all.rp_filter":     readOrEmpty("net/ipv4/conf/all/rp_filter"),
+		"net.ipv4.ip_forward":              readOrEmpty("net/ipv4/ip_forward"),
+		"net.ipv4.conf.all.rp_filter":      readOrEmpty("net/ipv4/conf/all/rp_filter"),
 		"net.ipv4.conf.all.src_valid_mark": readOrEmpty("net/ipv4/conf/all/src_valid_mark"),
-		"net.ipv6.conf.all.forwarding":    readOrEmpty("net/ipv6/conf/all/forwarding"),
-		"net.ipv6.conf.all.accept_ra":     readOrEmpty("net/ipv6/conf/all/accept_ra"),
+		"net.ipv6.conf.all.forwarding":     readOrEmpty("net/ipv6/conf/all/forwarding"),
+		"net.ipv6.conf.all.accept_ra":      readOrEmpty("net/ipv6/conf/all/accept_ra"),
 	}
 	if iface != "" {
 		values["net.ipv4.conf."+iface+".rp_filter"] = readOrEmpty(fmt.Sprintf("net/ipv4/conf/%s/rp_filter", iface))

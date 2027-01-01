@@ -193,6 +193,33 @@ cleanup_managed_network() {
     ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
     ip -6 route del local ::/0 dev lo table 100 2>/dev/null || true
   fi
+  resolv_backup="$DATA_DIR/data/linux-resolv-backup.json"
+  if [ -f "$resolv_backup" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$resolv_backup" <<'PY' 2>/dev/null || true
+import json, os, sys
+backup_path = sys.argv[1]
+resolv = "/etc/resolv.conf"
+with open(backup_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if data.get("was_symlink") and data.get("target"):
+    tmp = f"/etc/.msf-resolv-restore.{os.getpid()}"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    os.symlink(data["target"], tmp)
+    os.replace(tmp, resolv)
+else:
+    tmp = f"/etc/.msf-resolv-restore.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as out:
+        out.write(data.get("content", ""))
+    os.chmod(tmp, data.get("mode") or 0o644)
+    os.replace(tmp, resolv)
+os.unlink(backup_path)
+PY
+  elif [ -f /etc/resolv.conf ] && grep -q '# Managed by MSF' /etc/resolv.conf 2>/dev/null; then
+    printf 'nameserver 223.5.5.5\n' > /etc/.msf-resolv-restore.$$ && mv -f /etc/.msf-resolv-restore.$$ /etc/resolv.conf || true
+  fi
 }
 
 stop_pid_file "$DATA_DIR/data/mihomo.pid"

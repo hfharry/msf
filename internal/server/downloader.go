@@ -638,6 +638,36 @@ func (a *App) DownloadFile(rawURL, dest string, emit func(DownloadEvent)) error 
 	return a.downloadFile(rawURL, dest, emit)
 }
 
+// DirectGitHubAPIHTTPClient builds an HTTP client for official GitHub API
+// metadata/digest calls using only explicit proxy settings (never mirror
+// accelerator URL rewriting). Callers must defer the returned cleanup func to
+// close idle connections.
+func (a *App) DirectGitHubAPIHTTPClient(timeout time.Duration) (*http.Client, func()) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if a != nil && a.DB != nil {
+		proxy := a.downloadProxyURL()
+		if proxy == nil {
+			proxy = a.runningMihomoDownloadProxyURL()
+		}
+		if proxy != nil {
+			transport.Proxy = http.ProxyURL(proxy)
+		}
+	}
+	return &http.Client{Timeout: timeout, Transport: transport}, transport.CloseIdleConnections
+}
+
+// SavedGitHubToken returns the operator's saved GitHub API token (decrypted)
+// for direct official api.github.com calls only.
+func (a *App) SavedGitHubToken() string {
+	if a == nil || a.DB == nil {
+		return ""
+	}
+	return strings.TrimSpace(a.githubToken())
+}
+
 func (a *App) downloadHTTPClient() *http.Client {
 	return a.downloadHTTPClientFor(githubRoute{})
 }

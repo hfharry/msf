@@ -2,9 +2,12 @@
 Description=msf service
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
+KillMode=mixed
 User=root
 WorkingDirectory=/opt/msf
 Environment=PATH=/usr/sbin:/sbin:/usr/bin:/bin

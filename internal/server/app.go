@@ -31,6 +31,9 @@ type Options struct {
 	DataDir               string
 	Version               string
 	Build                 BuildInfo
+	ListenHost            string
+	ListenPort            int
+	ServiceName           string
 	RequestProcessRestart func(reason string) error
 }
 
@@ -44,13 +47,18 @@ type BuildInfo struct {
 }
 
 type App struct {
-	DataDir string
-	Version string
-	Build   BuildInfo
-	DB      *sql.DB
-	Secret  []byte
+	DataDir     string
+	Version     string
+	Build       BuildInfo
+	ListenHost  string
+	ListenPort  int
+	ServiceName string
+	DB          *sql.DB
+	Secret      []byte
 
 	Services *ServiceManager
+
+	selfUpdateMu sync.Mutex
 
 	monitorMu               sync.Mutex
 	monitorNetworkLast      monitorNetworkSample
@@ -147,6 +155,9 @@ func New(opts Options) (*App, error) {
 		DataDir:               opts.DataDir,
 		Version:               opts.Version,
 		Build:                 opts.Build,
+		ListenHost:            strings.TrimSpace(opts.ListenHost),
+		ListenPort:            opts.ListenPort,
+		ServiceName:           strings.TrimSpace(opts.ServiceName),
 		DB:                    db,
 		telemetry:             newTelemetryHistoryStore(),
 		operations:            newOperationController(),
@@ -195,6 +206,9 @@ func (a *App) BackgroundContext() context.Context {
 // SignalShutdown cancels background loops, active SSE streams, and in-flight
 // assistant or resource tasks so HTTP drain completes promptly on SIGTERM.
 func (a *App) SignalShutdown() {
+	if a.Services != nil {
+		a.Services.MarkShuttingDown()
+	}
 	if a.bgCancel != nil {
 		a.bgCancel()
 	}

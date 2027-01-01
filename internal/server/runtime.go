@@ -119,6 +119,19 @@ func (a *App) RestoreConfiguredRuntime(ctx context.Context) RuntimeRestoreReport
 	}
 	report.Errors = append(report.Errors, a.Services.StartEnabled(ctx)...)
 	report.Services = a.Services.List()
+	mihomoRequired := a.setting(serviceDesiredKey("mihomo"), "") == "true"
+	mosdnsRequired := cfg.AutoSetDNS && a.setting(serviceDesiredKey("mosdns"), "") == "true"
+	mihomoDown := mihomoRequired && !a.Services.Status("mihomo").Running
+	mosdnsDown := mosdnsRequired && !a.Services.Status("mosdns").Running
+	if (shouldRestoreNFT(cfg) && mihomoDown) || mosdnsDown {
+		msg := "skipped applying platform network because required managed core failed to start"
+		report.Errors = append(report.Errors, msg)
+		log.Print(msg)
+		if runtime.GOOS == "linux" {
+			report.NFT = a.nftStatus()
+		}
+		return report
+	}
 	if err := applyPlatformNetwork(ctx, a, cfg); err != nil {
 		msg := "failed to restore platform network: " + err.Error()
 		report.Errors = append(report.Errors, msg)

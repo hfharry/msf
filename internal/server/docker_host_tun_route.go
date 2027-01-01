@@ -29,7 +29,51 @@ func (a *App) afterServiceStart(name string) {
 	if normalizeServiceName(strings.ToLower(strings.TrimSpace(name))) != "mihomo" {
 		return
 	}
-	go a.applyDockerHostTunRouteFix()
+	a.bgWG.Add(1)
+	go func() {
+		defer a.bgWG.Done()
+		a.applyDockerHostTunRouteFix()
+	}()
+}
+
+// afterServiceAutoRestart runs after crash-recovery auto-restart succeeds so
+// memory-only runtime overrides (such as safe direct-mode keepalive) are
+// replayed onto the freshly spawned Mihomo process without duplicating PATCH
+// calls during orchestrated network-runtime transitions.
+func (a *App) afterServiceAutoRestart(name string) {
+	if normalizeServiceName(strings.ToLower(strings.TrimSpace(name))) != "mihomo" {
+		return
+	}
+	a.bgWG.Add(1)
+	go func() {
+		defer a.bgWG.Done()
+		a.replayMihomoDirectModeIfDesired()
+	}()
+}
+
+func (a *App) replayMihomoDirectModeIfDesired() {
+	if a == nil || a.networkRuntimeDesired() != runtimeStateDirect {
+		return
+	}
+	ctx := a.BackgroundContext()
+	for attempt := 0; attempt < 8; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		if a.networkRuntimeDesired() != runtimeStateDirect {
+			return
+		}
+		if err := a.setMihomoRuntimeMode("direct"); err == nil {
+			return
+		}
+		timer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func (a *App) applyDockerHostTunRouteFix() {
