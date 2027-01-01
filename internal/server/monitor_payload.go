@@ -258,11 +258,22 @@ func isLoopbackNetworkInterface(name string) bool {
 }
 
 func (a *App) monitorMihomoConnectionSummary() (float64, float64, float64) {
-	raw, ok := a.mihomoControllerMap("/connections")
-	if !ok {
+	if a != nil && a.telemetry != nil {
+		if avail, count, down, up, ok := a.telemetry.freshMihomoConnSummary(time.Now(), telemetryConnCacheMaxAge); ok {
+			if !avail {
+				return 0, 0, 0
+			}
+			return float64(count), down, up
+		}
+	}
+	avail, count, down, up := a.fetchMihomoConnectionsSummaryWithClient(nil)
+	if !avail {
 		return 0, 0, 0
 	}
-	return float64(len(anySlice(raw["connections"]))), numericMapValue(raw, "downloadTotal"), numericMapValue(raw, "uploadTotal")
+	if a != nil && a.telemetry != nil {
+		a.telemetry.storeMihomoConnSummary(time.Now(), avail, count, down, up)
+	}
+	return float64(count), down, up
 }
 
 func uint64FromAny(value any) uint64 {

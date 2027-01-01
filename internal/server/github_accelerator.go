@@ -73,7 +73,9 @@ func (a *App) probeManualAccelerator(ctx context.Context) manualAcceleratorProbe
 	}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
 	transport.Proxy = nil
+	defer transport.CloseIdleConnections()
 	client := &http.Client{Timeout: manualAcceleratorProbeTimeout, Transport: transport}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, prefix+"/"+manualAcceleratorProbeTarget, nil)
 	if err != nil {

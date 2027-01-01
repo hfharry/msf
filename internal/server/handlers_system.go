@@ -230,6 +230,7 @@ func fetchInternationalExit(client *http.Client) (map[string]any, error) {
 
 func networkExitHTTPClient(timeout time.Duration, proxyURL *url.URL) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
 	transport.Proxy = nil
 	if proxyURL != nil {
 		transport.Proxy = http.ProxyURL(proxyURL)

@@ -249,14 +249,18 @@ func (a *App) startSmartResourceDownload(spec smartResourceSpec) bool {
 		return false
 	}
 	jobID := time.Now().UnixNano()
-	ctx, cancel := context.WithTimeout(context.Background(), smartResourceDownloadTimeout)
+	ctx, cancel := context.WithTimeout(a.BackgroundContext(), smartResourceDownloadTimeout)
 	a.smartResourceJobs[spec.Key] = smartResourceState{
 		Key: spec.Key, Label: spec.Label, FileName: spec.FileName, SourceURL: spec.Source,
 		Status: "downloading", Progress: 1, Message: "正在连接官方发布服务", JobID: jobID,
 	}
 	a.smartResourceCancels[spec.Key] = smartResourceCancelEntry{JobID: jobID, Cancel: cancel}
 	a.smartResourceMu.Unlock()
-	go a.runSmartResourceDownload(ctx, spec, jobID)
+	a.bgWG.Add(1)
+	go func() {
+		defer a.bgWG.Done()
+		a.runSmartResourceDownload(ctx, spec, jobID)
+	}()
 	return true
 }
 

@@ -678,6 +678,7 @@ func (a *App) downloadHTTPClient() *http.Client {
 // selects the proxy path before this function is called.
 func (a *App) downloadHTTPClientFor(route githubRoute) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
 	if !route.Direct && a != nil && a.DB != nil {
 		proxy := a.downloadProxyURL()
 		if proxy == nil {

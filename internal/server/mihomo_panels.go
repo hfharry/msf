@@ -526,7 +526,11 @@ func (a *App) mihomoTrafficCachedPayload() map[string]any {
 	}
 	a.mihomoTrafficMu.Unlock()
 	if refresh {
-		go a.refreshMihomoTrafficCache()
+		a.bgWG.Add(1)
+		go func() {
+			defer a.bgWG.Done()
+			a.refreshMihomoTrafficCache()
+		}()
 	}
 	if hasCached {
 		return cached
