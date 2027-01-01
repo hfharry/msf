@@ -72,7 +72,7 @@ bind-address: "*"
 # 是否允许 LAN 内其他设备连接代理
 allow-lan: true
 # 高级路由标记
-routing-mark: 1
+routing-mark: 255
 # 控制面板
 # 控制器认证（secret 是与 external-controller 同级的顶层字段）：
 # 1. 配置里写了自己的 secret：优先使用你的值。

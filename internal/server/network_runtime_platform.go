@@ -52,7 +52,13 @@ func defaultApplyPlatformNetwork(ctx context.Context, a *App, cfg SetupConfig) e
 	switch platformNetworkGOOS {
 	case "linux":
 		var applyErr error
-		if shouldRestoreNFT(cfg) {
+		if a.networkRuntimeDesired() == runtimeStateStopped {
+			return nil
+		}
+		if err := a.applyLinuxGatewaySysctls(cfg); err != nil {
+			applyErr = err
+		}
+		if applyErr == nil && shouldRestoreNFT(cfg) {
 			// 升级部署不会重跑安装向导，这里在应用前重渲染 nft 文件，
 			// 让模板演进（如 CN UDP 直连集合）随二进制升级对存量安装生效。
 			// 渲染只读设置缓存与内嵌数据，可安全运行于恢复路径中。
@@ -65,7 +71,7 @@ func defaultApplyPlatformNetwork(ctx context.Context, a *App, cfg SetupConfig) e
 			if applyErr == nil {
 				_, applyErr = a.applyNFT(ctx)
 			}
-		} else if platformNetworkEUID() == 0 {
+		} else if applyErr == nil && platformNetworkEUID() == 0 {
 			_, applyErr = a.clearNFT(ctx)
 		}
 		if applyErr != nil {
@@ -98,6 +104,9 @@ func defaultRestorePlatformNetwork(ctx context.Context, a *App, cfg SetupConfig)
 			}
 		}
 		if err := a.restoreLinuxSystemDNS(cfg); err != nil {
+			errs = append(errs, err)
+		}
+		if err := restoreLinuxGatewaySysctls(a.DataDir); err != nil {
 			errs = append(errs, err)
 		}
 		return errors.Join(errs...)

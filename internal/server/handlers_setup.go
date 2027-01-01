@@ -146,6 +146,10 @@ func (a *App) handleSetupPreflight(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleSetupGetConfig(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	row := a.DB.QueryRow(`select username,email,timezone,web_port,amd64v3_enabled,selected_interface,mihomo_core_type,auto_set_dns,dns_on,dns_off,enable_ipv6,fake_ip_range_v4,fake_ip_range_v6,linux_proxy_mode,nft_proxy_policy,proxy_core,mos_dns_enabled,subscription_urls,mihomo_proxies,github_proxy_enabled,github_https_proxy,github_http_proxy,github_socks5_proxy,github_accelerator_enabled,github_accelerator_url,is_initialized from system_setups order by id desc limit 1`)
 	var cfg SetupConfig
 	var initialized bool
@@ -167,6 +171,10 @@ func (a *App) handleSetupGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleSetupPutConfig(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	a.configApplyMu.Lock()
 	defer a.configApplyMu.Unlock()
 	var cfg SetupConfig
@@ -918,15 +926,10 @@ func isDarwinVirtualSetupInterface(name string) bool {
 }
 
 func (a *App) handleSetupActivate(w http.ResponseWriter, r *http.Request) {
-	if a.IsInitialized() && a.setting(setupActivatedSettingKey, "") == "true" {
-		missing := []string{}
-		if cfg, ok := a.latestSetupConfig(); ok {
-			cfg.defaults()
-			missing = a.setupMissingComponentsForConfig(cfg)
-		}
-		if len(missing) == 0 {
+	if a.isSteadyStateActivated() {
+		if !a.requireAdmin(r) {
 			identity, err := a.authenticateRequest(r)
-			if err != nil || identity == nil || identity.User == nil || identity.User.Role != "admin" {
+			if err != nil || identity == nil || identity.User == nil || !identity.User.IsActive || identity.User.Role != "admin" {
 				writeError(w, http.StatusUnauthorized, "unauthorized", "请提供认证令牌")
 				return
 			}
@@ -1124,11 +1127,13 @@ func (a *App) handleSetupResetStatus(w http.ResponseWriter, _ *http.Request) {
 func (a *App) handleSetupDownload(w http.ResponseWriter, r *http.Request) {
 	component := normalizeComponent(r.PathValue("component"))
 	skipIfExists := isTruthy(r.URL.Query().Get("skip_if_exists"))
-	if !skipIfExists && a.IsInitialized() && a.setupComponentInstalled(component) {
-		identity, err := a.authenticateRequest(r)
-		if err != nil || identity == nil || identity.User == nil || identity.User.Role != "admin" {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "请提供认证令牌")
-			return
+	if a.isSteadyStateActivated() || (!skipIfExists && a.IsInitialized() && a.setupComponentInstalled(component)) {
+		if !a.requireAdmin(r) {
+			identity, err := a.authenticateRequest(r)
+			if err != nil || identity == nil || identity.User == nil || !identity.User.IsActive || identity.User.Role != "admin" {
+				writeError(w, http.StatusUnauthorized, "unauthorized", "请提供认证令牌")
+				return
+			}
 		}
 	}
 	w.Header().Set("Content-Type", "text/event-stream")

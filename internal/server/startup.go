@@ -519,7 +519,7 @@ func waitForStartup(done <-chan struct{}, cancel <-chan struct{}, pid int, probe
 	case <-first.C:
 	}
 	if probe != nil {
-		timeout := 5 * time.Second
+		timeout := 10 * time.Second
 		if probe.timeout > 0 {
 			timeout = probe.timeout
 		}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -328,11 +329,47 @@ type assistantReadInput struct {
 	Limit  int    `json:"limit,omitempty" jsonschema:"description=最多读取字节数"`
 }
 
+var assistantSecretLineRe = regexp.MustCompile(`(?i)(\b(?:secret|password|passwd|access_key_secret|api_key|apikey|private_key|refresh_token|access_token|auth_token|token|authorization)\b["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)(["']?)`)
+
+func isBlockedAssistantReadPath(path, dataDir string) bool {
+	cleaned := filepath.Clean(path)
+	lower := strings.ToLower(cleaned)
+	base := strings.ToLower(filepath.Base(cleaned))
+	switch cleaned {
+	case "/etc/shadow", "/etc/gshadow", "/etc/master.passwd":
+		return true
+	}
+	if strings.HasSuffix(lower, ".db") || strings.HasSuffix(lower, ".db-wal") || strings.HasSuffix(lower, ".db-shm") || strings.HasSuffix(lower, ".sqlite") || strings.HasSuffix(lower, ".sqlite3") {
+		return true
+	}
+	if strings.HasSuffix(lower, ".pem") || strings.HasSuffix(lower, ".key") || base == "id_rsa" || base == "id_ed25519" || base == "id_ecdsa" {
+		return true
+	}
+	if strings.TrimSpace(dataDir) != "" {
+		dbDir := filepath.Clean(filepath.Join(dataDir, "database"))
+		if cleaned == dbDir || strings.HasPrefix(cleaned, dbDir+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactAssistantTextSecrets(text string) string {
+	return assistantSecretLineRe.ReplaceAllString(text, "${1}[REDACTED]${3}")
+}
+
 func (s *assistantEinoToolSet) readFile(_ context.Context, input assistantReadInput) (result string, err error) {
 	started := time.Now()
 	path, err := normalizeAssistantHostPath(input.Path)
 	if err != nil {
 		return "", err
+	}
+	dataDir := ""
+	if s != nil && s.app != nil {
+		dataDir = s.app.DataDir
+	}
+	if isBlockedAssistantReadPath(path, dataDir) {
+		return "", fmt.Errorf("拒绝读取敏感凭据或数据库文件: %s", path)
 	}
 	s.emitToolStarted("read", "READ", path)
 	defer func() {
@@ -367,7 +404,7 @@ func (s *assistantEinoToolSet) readFile(_ context.Context, input assistantReadIn
 	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return marshalAssistantValue(map[string]any{"path": path, "binary": true, "bytes_read": len(data), "message": "二进制文件未原样返回"}), nil
 	}
-	return marshalAssistantValue(map[string]any{"path": path, "offset": input.Offset, "content": string(data), "truncated": truncated}), nil
+	return marshalAssistantValue(map[string]any{"path": path, "offset": input.Offset, "content": redactAssistantTextSecrets(string(data)), "truncated": truncated}), nil
 }
 
 type assistantWriteInput struct {

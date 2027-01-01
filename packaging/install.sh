@@ -144,20 +144,25 @@ trap 'exit 143' TERM
 
 install -m 0755 "$BIN_SRC" "$BIN_TMP"
 "$BIN_TMP" version >/dev/null
-# Keep the installed executable available if the candidate cannot migrate.
-"$BIN_TMP" migrate --config "$DATA_DIR"
 
 if command -v systemctl >/dev/null 2>&1 && [ -d "$SYSTEMD_RUN_DIR" ]; then
   USE_SYSTEMD="1"
+  # Validate database and layout migration against an isolated snapshot BEFORE
+  # touching or stopping any live service so rejected migrations leave the
+  # running PID, unit, and executable untouched.
+  "$BIN_TMP" migrate --config "$DATA_DIR" --dry-run
   # Stage the unit file before replacing the binary so unwritable unit dirs fail fast.
   cat > "$UNIT_TMP" <<EOF
 [Unit]
 Description=msf service
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
+KillMode=mixed
 User=root
 WorkingDirectory=$DATA_DIR
 Environment=PATH=/usr/sbin:/sbin:/usr/bin:/bin
@@ -188,12 +193,25 @@ EOF
   fi
 fi
 
+if [ "$USE_SYSTEMD" != "1" ]; then
+  # Keep the installed executable available if the candidate cannot migrate.
+  "$BIN_TMP" migrate --config "$DATA_DIR"
+fi
+
 if [ -e "$BIN_DEST" ] || [ -L "$BIN_DEST" ]; then
   cp -p "$BIN_DEST" "$BIN_BAK"
   HAD_BIN="1"
 fi
 
 ROLLBACK_NEEDED="1"
+if [ "$USE_SYSTEMD" = "1" ]; then
+  # Stop the old daemon before applying the live SQLite migration so no live
+  # process holds -wal/-shm open during DDL or snapshot rollback.
+  if [ "$START_SERVICE" = "1" ] && [ "$WAS_ACTIVE" = "1" ]; then
+    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+  fi
+  "$BIN_TMP" migrate --config "$DATA_DIR"
+fi
 mv -f "$BIN_TMP" "$BIN_DEST"
 
 if [ "$USE_SYSTEMD" = "1" ]; then
@@ -205,6 +223,28 @@ if [ "$USE_SYSTEMD" = "1" ]; then
     if ! systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
       echo "error: service $SERVICE_NAME is not active after restart; rolling back" >&2
       exit 1
+    fi
+    if command -v sleep >/dev/null 2>&1; then
+      init_pid="$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)"
+      checks=0
+      while [ "$checks" -lt 8 ]; do
+        sleep 0.25
+        if ! systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+          echo "error: service $SERVICE_NAME exited during startup readiness window; rolling back" >&2
+          exit 1
+        fi
+        cur_pid="$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)"
+        nrestarts="$(systemctl show -p NRestarts --value "$SERVICE_NAME" 2>/dev/null || true)"
+        if [ -n "$init_pid" ] && [ "$init_pid" != "0" ] && [ -n "$cur_pid" ] && [ "$cur_pid" != "$init_pid" ]; then
+          echo "error: service $SERVICE_NAME restarted during startup readiness window; rolling back" >&2
+          exit 1
+        fi
+        if [ -n "$nrestarts" ] && [ "$nrestarts" != "0" ]; then
+          echo "error: service $SERVICE_NAME crashed during startup readiness window (NRestarts=$nrestarts); rolling back" >&2
+          exit 1
+        fi
+        checks=$((checks + 1))
+      done
     fi
   fi
   ROLLBACK_NEEDED="0"

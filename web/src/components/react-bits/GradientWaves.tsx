@@ -58,13 +58,26 @@ export default function GradientWaves({
     };
     syncRef.current = sync;
 
-    void import("./gradient-waves-renderer").then(({ createWaveRenderer }) => {
+    let idleHandle = 0;
+    const loadWaveRenderer = () => {
       if (disposed) return;
-      renderer = createWaveRenderer(canvas, getFrame(), powerPreference);
-      container.dataset.waveRenderer = "three";
-    }).catch(() => {
-      if (!disposed) container.dataset.waveRenderer = "unavailable";
-    });
+      void import("./gradient-waves-renderer").then(({ createWaveRenderer }) => {
+        if (disposed) return;
+        renderer = createWaveRenderer(canvas, getFrame(), powerPreference);
+        container.dataset.waveRenderer = "three";
+      }).catch(() => {
+        if (!disposed) container.dataset.waveRenderer = "unavailable";
+      });
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === "function") {
+      idleHandle = w.requestIdleCallback(loadWaveRenderer, { timeout: 300 });
+    } else {
+      idleHandle = window.setTimeout(loadWaveRenderer, 120);
+    }
 
     const resize = () => { rect = container.getBoundingClientRect(); sync(); };
     const observer = new ResizeObserver(resize);
@@ -86,6 +99,13 @@ export default function GradientWaves({
 
     return () => {
       disposed = true;
+      if (idleHandle) {
+        if (typeof w.cancelIdleCallback === "function") {
+          w.cancelIdleCallback(idleHandle);
+        } else {
+          window.clearTimeout(idleHandle);
+        }
+      }
       observer.disconnect();
       intersection?.disconnect();
       document.removeEventListener("visibilitychange", sync);

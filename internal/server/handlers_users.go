@@ -159,7 +159,25 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "last_admin", "cannot disable or demote the last active admin")
 		return
 	}
-	_, err = a.DB.Exec(`update users set email=?,display_name=?,role=?,is_active=?,updated_at=? where id=?`, req.Email, req.DisplayName, req.Role, active, time.Now(), id)
+	invalidateSessions := !active || !strings.EqualFold(req.Role, old.Role)
+	tx, err := a.DB.Begin()
+	if err != nil {
+		a.audit(currentUser(r), "user.update", "users", strconv.FormatInt(id, 10), false, err.Error())
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	defer tx.Rollback()
+	if invalidateSessions {
+		_, err = tx.Exec(`update users set email=?,display_name=?,role=?,is_active=?,auth_version=coalesce(auth_version,0)+1,updated_at=? where id=?`, req.Email, req.DisplayName, req.Role, active, time.Now(), id)
+	} else {
+		_, err = tx.Exec(`update users set email=?,display_name=?,role=?,is_active=?,updated_at=? where id=?`, req.Email, req.DisplayName, req.Role, active, time.Now(), id)
+	}
+	if err == nil && invalidateSessions {
+		_, err = tx.Exec(`update refresh_tokens set revoked=true where user_id=? and revoked=false`, id)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
 	if err != nil {
 		a.audit(currentUser(r), "user.update", "users", strconv.FormatInt(id, 10), false, err.Error())
 		writeError(w, http.StatusBadRequest, "update_failed", err.Error())
@@ -189,7 +207,21 @@ func (a *App) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "last_admin", "cannot delete the last admin")
 		return
 	}
-	_, err = a.DB.Exec(`update users set deleted_at=?,updated_at=? where id=?`, time.Now(), time.Now(), id)
+	tx, err := a.DB.Begin()
+	if err != nil {
+		a.audit(currentUser(r), "user.delete", "users", strconv.FormatInt(id, 10), false, err.Error())
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	defer tx.Rollback()
+	now := time.Now()
+	_, err = tx.Exec(`update users set deleted_at=?,is_active=false,auth_version=coalesce(auth_version,0)+1,updated_at=? where id=?`, now, now, id)
+	if err == nil {
+		_, err = tx.Exec(`update refresh_tokens set revoked=true where user_id=? and revoked=false`, id)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
 	if err != nil {
 		a.audit(currentUser(r), "user.delete", "users", strconv.FormatInt(id, 10), false, err.Error())
 		writeError(w, http.StatusBadRequest, "delete_failed", err.Error())
@@ -244,7 +276,20 @@ func (a *App) handleToggleUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "last_admin", "cannot disable the last active admin")
 		return
 	}
-	_, err = a.DB.Exec(`update users set is_active = not is_active, updated_at=? where id=?`, time.Now(), id)
+	tx, err := a.DB.Begin()
+	if err != nil {
+		a.audit(currentUser(r), "user.toggle_active", "users", strconv.FormatInt(id, 10), false, err.Error())
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`update users set is_active = not is_active, auth_version = coalesce(auth_version,0)+1, updated_at=? where id=?`, time.Now(), id)
+	if err == nil {
+		_, err = tx.Exec(`update refresh_tokens set revoked=true where user_id=? and revoked=false`, id)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
 	if err != nil {
 		a.audit(currentUser(r), "user.toggle_active", "users", strconv.FormatInt(id, 10), false, err.Error())
 		writeError(w, http.StatusBadRequest, "toggle_failed", err.Error())

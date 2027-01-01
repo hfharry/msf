@@ -110,19 +110,35 @@ func (a *App) ShutdownRuntime(ctx context.Context) error {
 // managed policy route priorities/local routes (used by systemd ExecStopPost
 // and uninstall fallback so third-party table 100 rules are never touched).
 func CleanupManagedLinuxNetwork(ctx context.Context) error {
+	return CleanupManagedLinuxNetworkWithDataDir(ctx, "")
+}
+
+// CleanupManagedLinuxNetworkWithDataDir cleans msf-owned nftables/policy routes
+// and, when dataDir is provided, also idempotently restores host /etc/resolv.conf
+// and Linux gateway sysctls from MSF's persisted backups.
+func CleanupManagedLinuxNetworkWithDataDir(ctx context.Context, dataDir string) error {
 	if IsDockerRuntime() && !DockerCleanupNetworkOnExit() {
 		return nil
 	}
-	return cleanupManagedLinuxNetworkWithRunner(ctx, combinedOutputWithTimeout)
+	return cleanupManagedLinuxNetworkWithDataDirAndRunner(ctx, dataDir, combinedOutputWithTimeout)
 }
 
 func cleanupManagedLinuxNetworkWithRunner(
 	ctx context.Context,
 	run func(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error),
 ) error {
+	return cleanupManagedLinuxNetworkWithDataDirAndRunner(ctx, "", run)
+}
+
+func cleanupManagedLinuxNetworkWithDataDirAndRunner(
+	ctx context.Context,
+	dataDir string,
+	run func(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error),
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var errs []error
 	_, _ = run(ctx, 5*time.Second, "nft", "delete", "table", "inet", "msf")
 	for _, family := range []struct {
 		showArgs []string
@@ -154,7 +170,15 @@ func cleanupManagedLinuxNetworkWithRunner(
 		}
 		_, _ = run(ctx, 5*time.Second, "ip", family.routeDel...)
 	}
-	return nil
+	if strings.TrimSpace(dataDir) != "" {
+		if err := restoreLinuxSystemDNSAtPath(dataDir, linuxResolvConfPath, SetupConfig{}); err != nil {
+			errs = append(errs, err)
+		}
+		if err := restoreLinuxGatewaySysctls(dataDir); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (a *App) shouldCleanupDockerNetwork() bool {

@@ -32,7 +32,7 @@ interface NormalizedLogEntry {
   searchText: string;
 }
 
-const services: Service[] = ["msf", "mosdns", "singbox", "mihomo"];
+const services: Service[] = ["msf", "mosdns", "mihomo"];
 const levels: Array<"all" | Level> = ["all", "ERROR", "WARN", "INFO", "DEBUG"];
 const badgeClass: Record<Level, string> = {
   ERROR: "bg-red-600 dark:bg-red-500 text-white",

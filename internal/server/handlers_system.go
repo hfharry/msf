@@ -230,6 +230,7 @@ func fetchInternationalExit(client *http.Client) (map[string]any, error) {
 
 func networkExitHTTPClient(timeout time.Duration, proxyURL *url.URL) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
 	transport.Proxy = nil
 	if proxyURL != nil {
 		transport.Proxy = http.ProxyURL(proxyURL)
@@ -437,6 +438,39 @@ func (a *App) handleNFTApply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "output": output, "data": a.nftStatus()})
 }
 
+const nftMaxElementLinesPerBatch = 5
+
+// splitNFTApplyBatches separates large chunked `add element inet msf china_udp_ipv*`
+// lines from the base table/chain definition so each `nft -f -` invocation
+// stays well below nftables 1.0.6's 2*wmem_default (~425 KiB) single-sendmsg
+// netlink socket limit on Debian 12.
+func splitNFTApplyBatches(config string, maxElemLinesPerBatch int) (string, []string) {
+	if maxElemLinesPerBatch <= 0 {
+		maxElemLinesPerBatch = nftMaxElementLinesPerBatch
+	}
+	var base strings.Builder
+	var elemLines []string
+	for _, line := range strings.SplitAfter(config, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "add element inet msf china_udp_ipv") {
+			elemLines = append(elemLines, line)
+			continue
+		}
+		base.WriteString(line)
+	}
+	if len(elemLines) == 0 {
+		return base.String(), nil
+	}
+	batches := make([]string, 0, (len(elemLines)+maxElemLinesPerBatch-1)/maxElemLinesPerBatch)
+	for i := 0; i < len(elemLines); i += maxElemLinesPerBatch {
+		end := i + maxElemLinesPerBatch
+		if end > len(elemLines) {
+			end = len(elemLines)
+		}
+		batches = append(batches, strings.Join(elemLines[i:end], ""))
+	}
+	return base.String(), batches
+}
+
 func (a *App) applyNFT(ctx context.Context) (string, error) {
 	a.nftMu.Lock()
 	defer a.nftMu.Unlock()
@@ -451,16 +485,18 @@ func (a *App) applyNFT(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// nft commits a file as one batch. The idempotent add also makes the
-	// delete valid on first install, without requiring the newer destroy verb.
-	batch := "add table inet msf\ndelete table inet msf\n" + config
-	// A valid file can contain only definitions or a different table.
-	// Require the replacement to exist in this transaction. The temporary
-	// chain never becomes visible, and create rejects a name collision.
-	batch += "\ncreate chain inet msf __msf_reload_check\ndelete chain inet msf __msf_reload_check\n"
+	baseBody, elemBatches := splitNFTApplyBatches(config, nftMaxElementLinesPerBatch)
+	wrapReplaceBatch := func(body string) string {
+		// nft commits a file as one batch. The idempotent add also makes the
+		// delete valid on first install, without requiring the newer destroy verb.
+		// Require the replacement to exist in this transaction. The temporary
+		// chain never becomes visible, and create rejects a name collision.
+		return "add table inet msf\ndelete table inet msf\n" + body +
+			"\ncreate chain inet msf __msf_reload_check\ndelete chain inet msf __msf_reload_check\n"
+	}
 	var output bytes.Buffer
-	nft := func(ctx context.Context, args ...string) error {
-		out, err := combinedOutputWithInput(ctx, 8*time.Second, strings.NewReader(batch), "nft", args...)
+	runNFTInput := func(ctx context.Context, input string, args ...string) error {
+		out, err := combinedOutputWithInput(ctx, 8*time.Second, strings.NewReader(input), "nft", args...)
 		appendCommandOutput(&output, out)
 		if err != nil {
 			return fmt.Errorf("apply nftables %s: %w", nftPath, err)
@@ -472,16 +508,50 @@ func (a *App) applyNFT(ctx context.Context) (string, error) {
 	if err != nil {
 		return output.String(), err
 	}
-	if len(plan) > 0 {
-		// Reject invalid batches before changing any policy route.
-		if err := nft(ctx, "-c", "-f", "-"); err != nil {
+	if len(elemBatches) <= 1 {
+		batch := wrapReplaceBatch(config)
+		if len(plan) > 0 {
+			// Reject invalid batches before changing any policy route.
+			if err := runNFTInput(ctx, batch, "-c", "-f", "-"); err != nil {
+				return output.String(), err
+			}
+		}
+		err = commitPolicyRoutes(ctx, plan, func(ctx context.Context, args ...string) error {
+			return runNetworkCommand(ctx, &output, 8*time.Second, args...)
+		}, func(ctx context.Context) error {
+			return runNFTInput(ctx, batch, "-f", "-")
+		})
+		return output.String(), err
+	}
+
+	// Multi-batch commit for large CN CIDR sets: dry-run every chunk against
+	// the full base table before mutating policy routes or the live table.
+	for _, chunk := range elemBatches {
+		if err := runNFTInput(ctx, wrapReplaceBatch(baseBody+"\n"+chunk), "-c", "-f", "-"); err != nil {
 			return output.String(), err
 		}
 	}
+	prevOut, prevErr := combinedOutputWithTimeout(ctx, 5*time.Second, "nft", "list", "table", "inet", "msf")
+	firstBatch := wrapReplaceBatch(baseBody + "\n" + elemBatches[0])
 	err = commitPolicyRoutes(ctx, plan, func(ctx context.Context, args ...string) error {
 		return runNetworkCommand(ctx, &output, 8*time.Second, args...)
 	}, func(ctx context.Context) error {
-		return nft(ctx, "-f", "-")
+		if err := runNFTInput(ctx, firstBatch, "-f", "-"); err != nil {
+			return err
+		}
+		for _, chunk := range elemBatches[1:] {
+			if err := runNFTInput(ctx, chunk, "-f", "-"); err != nil {
+				rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if prevErr == nil && len(bytes.TrimSpace(prevOut)) > 0 {
+					_, _ = combinedOutputWithInput(rbCtx, 5*time.Second, strings.NewReader("add table inet msf\ndelete table inet msf\n"+string(prevOut)), "nft", "-f", "-")
+				} else {
+					_, _ = combinedOutputWithTimeout(rbCtx, 5*time.Second, "nft", "delete", "table", "inet", "msf")
+				}
+				return err
+			}
+		}
+		return nil
 	})
 	return output.String(), err
 }
@@ -571,7 +641,7 @@ func sanitizedNFTConfig(path string) (string, error) {
 		return "", fmt.Errorf("empty nftables config: %s", path)
 	}
 	if sanitized != string(raw) {
-		if err := os.WriteFile(path, []byte(sanitized), info.Mode()); err != nil {
+		if err := atomicWriteFile(path, []byte(sanitized), info.Mode()); err != nil {
 			return "", err
 		}
 	}
@@ -705,7 +775,15 @@ func containsManagedLocalRoute(output string) bool {
 }
 
 func (a *App) nftStatus() map[string]any {
-	status := map[string]any{"supported": runtime.GOOS == "linux", "is_root": os.Geteuid() == 0, "table_loaded": false, "rule_loaded": false}
+	status := map[string]any{
+		"supported":     runtime.GOOS == "linux",
+		"is_root":       os.Geteuid() == 0,
+		"table_loaded":  false,
+		"rule_loaded":   false,
+		"route_loaded":  false,
+		"rule6_loaded":  false,
+		"route6_loaded": false,
+	}
 	if runtime.GOOS != "linux" {
 		return status
 	}
@@ -713,10 +791,19 @@ func (a *App) nftStatus() map[string]any {
 		status["table_loaded"] = true
 		status["nft"] = string(out)
 	}
-	if out, err := combinedOutputWithTimeout(context.Background(), 3*time.Second, "ip", "rule", "show"); err == nil {
+	if out, err := combinedOutputWithTimeout(context.Background(), 3*time.Second, "ip", "-N", "rule", "show"); err == nil {
 		text := string(out)
-		status["rule_loaded"] = strings.Contains(text, "fwmark 0x1") && strings.Contains(text, "lookup 100")
+		status["rule_loaded"] = containsManagedPolicyRule(text)
 		status["ip_rules"] = text
+	}
+	if out, err := combinedOutputWithTimeout(context.Background(), 3*time.Second, "ip", "route", "show", "table", "100"); err == nil {
+		status["route_loaded"] = containsManagedLocalRoute(string(out))
+	}
+	if out, err := combinedOutputWithTimeout(context.Background(), 3*time.Second, "ip", "-6", "-N", "rule", "show"); err == nil {
+		status["rule6_loaded"] = containsManagedPolicyRule(string(out))
+	}
+	if out, err := combinedOutputWithTimeout(context.Background(), 3*time.Second, "ip", "-6", "route", "show", "table", "100"); err == nil {
+		status["route6_loaded"] = containsManagedLocalRoute(string(out))
 	}
 	return status
 }
@@ -816,19 +903,24 @@ func (a *App) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, payload)
 }
 
+var applyNFTForSettingsRefresh = func(a *App, ctx context.Context) error {
+	_, err := a.applyNFT(ctx)
+	return err
+}
+
 func (a *App) refreshNFTForNetworkSettings(ctx context.Context) (bool, error) {
 	cfg, ok := a.latestSetupConfig()
 	if !ok || isTUNProxyMode(cfg.LinuxProxyMode) || !shouldRestoreNFT(cfg) {
 		return false, nil
 	}
 	path := filepath.Join(a.DataDir, "configs/network/network.nft")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := atomicWriteFile(path, []byte(a.renderNFT(cfg)), 0o644); err != nil {
 		return false, err
 	}
-	if err := os.WriteFile(path, []byte(a.renderNFT(cfg)), 0o644); err != nil {
-		return false, err
+	if a.networkRuntimeDesired() == runtimeStateStopped || (a.Services != nil && !a.Services.Status("mihomo").Running) {
+		return false, nil
 	}
-	if _, err := a.applyNFT(ctx); err != nil {
+	if err := applyNFTForSettingsRefresh(a, ctx); err != nil {
 		return false, err
 	}
 	return true, a.setSetting(nftDesiredKey, "true")

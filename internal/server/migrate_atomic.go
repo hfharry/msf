@@ -12,6 +12,16 @@ import (
 // snapshot before applying them to opts.DataDir, rolling back database state
 // if the live apply step fails after dry-run validation succeeds.
 func MigrateDataDir(opts Options) error {
+	return migrateDataDir(opts, false)
+}
+
+// MigrateDataDirDryRun validates database and layout migrations against an
+// isolated snapshot without modifying opts.DataDir or the live SQLite WAL.
+func MigrateDataDirDryRun(opts Options) error {
+	return migrateDataDir(opts, true)
+}
+
+func migrateDataDir(opts Options, dryRunOnly bool) error {
 	if opts.DataDir == "" {
 		return fmt.Errorf("data dir is required")
 	}
@@ -85,6 +95,9 @@ func MigrateDataDir(opts Options) error {
 	dryApp.Close()
 	if layoutErr != nil {
 		return layoutErr
+	}
+	if dryRunOnly {
+		return nil
 	}
 
 	liveApp, err := New(opts)

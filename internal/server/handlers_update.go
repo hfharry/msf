@@ -268,6 +268,20 @@ func (a *App) selfUpdateState() map[string]any {
 				item["can_install"] = true
 			}
 		}
+		if oneOf(status, "installing", "restarting") {
+			if installErr := a.consumeDetachedSelfUpdateError(); installErr != "" {
+				status = "failed"
+				phase = "failed"
+				progress = 95
+				message = "安装更新失败"
+				errText = installErr
+				item["status"] = status
+				item["phase"] = phase
+				item["progress"] = progress
+				item["message"] = message
+				item["error_message"] = errText
+			}
+		}
 		if latest != "" && !versionDifferent(a.Version, latest) && !devUpdateSuppressed(a.Version, latest) && oneOf(status, "installing", "restarting", "downloaded", "checked") {
 			item["current_version"] = a.Version
 			item["has_update"] = false
@@ -343,6 +357,10 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleUpdateConfigPut(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	var raw map[string]any
 	if err := decodeJSON(r, &raw); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -429,6 +447,15 @@ func (a *App) handleUpdateReleases(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	if !a.selfUpdateMu.TryLock() {
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "更新任务正在进行中，请勿重复提交", "data": a.selfUpdateState()})
+		return
+	}
+	defer a.selfUpdateMu.Unlock()
 	if IsDockerRuntime() {
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": DockerUpdateDisabledReason(), "data": a.selfUpdateState()})
 		return
@@ -499,6 +526,15 @@ func (a *App) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	if !a.selfUpdateMu.TryLock() {
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "更新任务正在进行中，请勿重复提交", "data": a.selfUpdateState()})
+		return
+	}
+	defer a.selfUpdateMu.Unlock()
 	if IsDockerRuntime() {
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": DockerUpdateDisabledReason(), "data": a.selfUpdateState()})
 		return
@@ -570,15 +606,15 @@ func (a *App) startSelfUpdateInstaller(archivePath string) error {
 	if err := os.Chmod(installScript, 0755); err != nil {
 		return err
 	}
-	args := []string{
-		"--prefix", selfUpdateInstallPrefix(),
-		"--data-dir", a.DataDir,
-		"--service-name", "msf",
-		"--port", strconv.Itoa(a.selfUpdateWebPort()),
-	}
+	args := a.selfUpdateInstallArgs(selfUpdateInstallPrefix())
+	_ = os.Remove(selfUpdateLastErrorPath(a.DataDir))
 	if serverSystemdAvailable() {
 		unit := "msf-self-update-" + time.Now().Format("20060102150405")
-		runArgs := systemdRunSelfUpdateArgs(unit, installScript, args)
+		wrapperScript, err := a.writeSelfUpdateWrapperScript(workDir, installScript)
+		if err != nil {
+			return fmt.Errorf("prepare self update wrapper: %w", err)
+		}
+		runArgs := systemdRunSelfUpdateArgs(unit, wrapperScript, args)
 		if err := a.writeSelfUpdateTask(selfUpdateTask{Kind: "systemd", Unit: unit, StartedAt: time.Now()}); err != nil {
 			return fmt.Errorf("record self update task: %w", err)
 		}
@@ -620,6 +656,77 @@ func (a *App) startSelfUpdateInstaller(archivePath string) error {
 	return nil
 }
 
+func selfUpdateLastErrorPath(dataDir string) string {
+	return filepath.Join(dataDir, "data", "updates", "last-install-error.json")
+}
+
+func (a *App) consumeDetachedSelfUpdateError() string {
+	if a == nil || a.DataDir == "" {
+		return ""
+	}
+	path := selfUpdateLastErrorPath(a.DataDir)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	msg := strings.TrimSpace(string(raw))
+	if json.Unmarshal(raw, &payload) == nil && strings.TrimSpace(payload.Error) != "" {
+		msg = strings.TrimSpace(payload.Error)
+	}
+	if msg == "" {
+		msg = "后台安装脚本异常退出"
+	}
+	_ = os.Remove(path)
+	a.clearSelfUpdateTask()
+	a.setSelfUpdateState("failed", "failed", 95, "安装更新失败", msg, "error", "安装更新失败: "+msg)
+	return msg
+}
+
+func (a *App) selfUpdateInstallArgs(prefix string) []string {
+	if strings.TrimSpace(prefix) == "" {
+		prefix = "/usr/local"
+	}
+	args := []string{
+		"--prefix", prefix,
+		"--data-dir", a.DataDir,
+		"--service-name", a.daemonServiceName(),
+	}
+	if host := a.selfUpdateListenHost(); host != "" {
+		args = append(args, "--host", host)
+	}
+	args = append(args, "--port", strconv.Itoa(a.selfUpdateWebPort()))
+	return args
+}
+
+func (a *App) writeSelfUpdateWrapperScript(workDir, installScript string) (string, error) {
+	wrapperPath := filepath.Join(workDir, "run-install.sh")
+	errPath := selfUpdateLastErrorPath(a.DataDir)
+	markerPath := filepath.Join(a.DataDir, selfUpdateTaskMarkerName)
+	script := fmt.Sprintf(`#!/bin/sh
+set -u
+log_file="$(mktemp /tmp/msf-self-update-log.XXXXXX 2>/dev/null || echo /tmp/msf-self-update.log)"
+err_file=%q
+marker_file=%q
+if /bin/sh %q "$@" >"$log_file" 2>&1; then
+  rm -f "$log_file" "$err_file" "$marker_file"
+  exit 0
+fi
+rc=$?
+tail_msg="$(tail -n 20 "$log_file" 2>/dev/null | tr '\n' ' ' | sed 's/"/\\"/g')"
+mkdir -p "$(dirname "$err_file")" 2>/dev/null || true
+printf '{"exit_code":%%d,"error":"install.sh exited %%d: %%s"}\n' "$rc" "$rc" "$tail_msg" > "$err_file"
+rm -f "$log_file" "$marker_file"
+exit "$rc"
+`, errPath, markerPath, installScript)
+	if err := atomicWriteFile(wrapperPath, []byte(script), 0o755); err != nil {
+		return "", err
+	}
+	return wrapperPath, nil
+}
+
 func systemdRunSelfUpdateArgs(unit, installScript string, args []string) []string {
 	runArgs := []string{
 		"--unit", unit,
@@ -642,6 +749,9 @@ func selfUpdateInstallPrefix() string {
 	if err != nil {
 		return "/usr/local"
 	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		exe = resolved
+	}
 	dir := filepath.Dir(exe)
 	if filepath.Base(dir) == "bin" {
 		return filepath.Dir(dir)
@@ -649,7 +759,17 @@ func selfUpdateInstallPrefix() string {
 	return "/usr/local"
 }
 
+func (a *App) selfUpdateListenHost() string {
+	if a != nil && strings.TrimSpace(a.ListenHost) != "" {
+		return strings.TrimSpace(a.ListenHost)
+	}
+	return ""
+}
+
 func (a *App) selfUpdateWebPort() int {
+	if a != nil && a.ListenPort > 0 {
+		return a.ListenPort
+	}
 	var port int
 	if err := a.DB.QueryRow(`select web_port from system_setups order by id desc limit 1`).Scan(&port); err != nil || port <= 0 {
 		return 7777
@@ -774,6 +894,10 @@ func (a *App) handleComponentUpdateCheck(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *App) handleComponentUpdateRun(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	component := normalizeComponent(r.PathValue("component"))
 	if component == "" {
 		writeError(w, http.StatusBadRequest, "bad_component", "unknown component")
@@ -885,6 +1009,10 @@ func (a *App) handleComponentUpdateConfig(w http.ResponseWriter, r *http.Request
 }
 
 func (a *App) handleComponentUpdateConfigPut(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	component := normalizeComponent(r.PathValue("component"))
 	var req struct {
 		AutoCheck     bool `json:"auto_check"`

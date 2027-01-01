@@ -20,6 +20,10 @@ import (
 const maxComponentUploadSize = 256 << 20
 
 func (a *App) handleComponentUpdateUpload(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
 	component := normalizeComponent(r.PathValue("component"))
 	if component == "" {
 		writeError(w, http.StatusBadRequest, "bad_component", "unknown component")
@@ -485,16 +489,22 @@ func copyDir(src, dest string) error {
 			return err
 		}
 		target := filepath.Join(dest, rel)
+		if d.IsDir() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		// Skip runtime sockets, FIFOs, symlinks, and other non-regular files
+		// in the live directory so staging a restore never fails on active IPC.
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
-			return os.MkdirAll(target, info.Mode())
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("cannot copy non-regular file %s", rel)
-		}
-		return copyFile(path, target, info.Mode())
+		return copyFile(path, target, info.Mode().Perm())
 	})
 }

@@ -5,18 +5,34 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-const sqliteBusyTimeoutMS = 10000
+const (
+	sqliteBusyTimeoutMS    = 10000
+	sqliteJournalSizeLimit = 64 * 1024 * 1024
+)
 
 func databasePath(dataDir string) string {
 	return filepath.Join(dataDir, "database", "msf.db")
 }
 
 // openSQLiteDB opens a single-connection SQLite handle with a shared busy
-// timeout so concurrent readers/writers wait instead of failing immediately.
+// timeout and WAL/synchronous/journal_size_limit PRAGMAs baked into the DSN
+// so every connection inherits consistent durability and lock-wait behavior.
 func openSQLiteDB(dbPath string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", dbPath)
+	dsn := dbPath
+	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file::memory:") {
+		sep := "?"
+		if strings.Contains(dbPath, "?") {
+			sep = "&"
+		}
+		dsn = fmt.Sprintf(
+			"%s%s_pragma=busy_timeout(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(%d)",
+			dbPath, sep, sqliteBusyTimeoutMS, sqliteJournalSizeLimit,
+		)
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}

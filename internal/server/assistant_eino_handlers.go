@@ -50,22 +50,26 @@ func (s *assistantSSEStream) Emit(event string, payload any) {
 	s.flusher.Flush()
 }
 
+const assistantTurnTimeout = 3 * time.Minute
+
 func (a *App) streamAssistantEinoTurn(w http.ResponseWriter, r *http.Request, user *User, settings assistantSettings, sessionID string, mode assistant.ExecutionMode, messages []assistantMessage) {
 	stream, err := newAssistantSSEStream(w)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "assistant_stream_unavailable", err.Error())
 		return
 	}
+	turnCtx, cancelTurn := context.WithTimeout(r.Context(), assistantTurnTimeout)
+	defer cancelTurn()
 	stream.Emit("start", map[string]any{"session_id": sessionID, "runtime": assistantRuntimeName, "execution_mode": mode})
 	checkpointID := "checkpoint-" + randomHex(16)
-	runtime, err := a.newAssistantEinoRuntime(r.Context(), user.ID, sessionID, mode, settings, stream.Emit)
+	runtime, err := a.newAssistantEinoRuntime(turnCtx, user.ID, sessionID, mode, settings, stream.Emit)
 	if err != nil {
 		a.failAssistantRun(sessionID, user.ID, err)
 		stream.Emit("error", map[string]any{"message": err.Error()})
 		return
 	}
 	providerMessages := trimAssistantVisibleContext(messages, settings.ContextTokens)
-	result, err := a.consumeAssistantEinoEvents(r.Context(), runtime.Run(r.Context(), assistantMessagesToEino(providerMessages), checkpointID), stream.Emit)
+	result, err := a.consumeAssistantEinoEvents(turnCtx, runtime.Run(turnCtx, assistantMessagesToEino(providerMessages), checkpointID), stream.Emit)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) && r.Context().Err() != nil {
 			_ = a.assistantCheckpointStore(user.ID, sessionID).Delete(context.Background(), checkpointID)
@@ -183,9 +187,11 @@ func (a *App) resumeAssistantAction(w http.ResponseWriter, r *http.Request, user
 	}
 	a.audit(user, "assistant.action."+decisionText, action.ToolName, fmt.Sprintf("session=%s capability=%s", action.SessionID, action.Capability), true, "")
 
+	turnCtx, cancelTurn := context.WithTimeout(r.Context(), assistantTurnTimeout)
+	defer cancelTurn()
 	if !streamResponse {
 		collector := &assistantBufferedResponse{}
-		a.resumeAssistantEinoAction(r.Context(), collector.Emit, user, settings, mode, action, approved, reason)
+		a.resumeAssistantEinoAction(turnCtx, collector.Emit, user, settings, mode, action, approved, reason)
 		writeJSON(w, http.StatusOK, map[string]any{"success": collector.err == "", "data": map[string]any{"result": collector.content, "status_code": collector.statusCode, "session_id": action.SessionID}, "message": collector.err})
 		return
 	}
@@ -196,7 +202,7 @@ func (a *App) resumeAssistantAction(w http.ResponseWriter, r *http.Request, user
 		return
 	}
 	stream.Emit("start", map[string]any{"session_id": action.SessionID, "runtime": assistantRuntimeName, "resumed": true, "execution_mode": mode})
-	a.resumeAssistantEinoAction(r.Context(), stream.Emit, user, settings, mode, action, approved, reason)
+	a.resumeAssistantEinoAction(turnCtx, stream.Emit, user, settings, mode, action, approved, reason)
 }
 
 func (a *App) cancelAssistantActionWithoutRuntime(w http.ResponseWriter, user *User, action assistantPendingAction, reason string, streamResponse bool) {

@@ -120,13 +120,19 @@ export default function LoginPage() {
     return () => observer.disconnect();
   }, []);
 
+  const [releaseUrl, setReleaseUrl] = useState("https://github.com/scoltzero/msf/releases/tag/v0.7.0");
+
   useEffect(() => {
     let cancelled = false;
     api<any>("/api/v1/version", { skipAuth: true })
       .then((payload) => {
-        const version = apiData<{ version?: string }>(payload)?.version;
-        if (!cancelled && version) {
-          setReleaseVersion(`v ${version}`);
+        const info = apiData<{ version?: string; github_repo?: string }>(payload);
+        if (!cancelled && info?.version) {
+          setReleaseVersion(`v ${info.version}`);
+        }
+        if (!cancelled && info?.github_repo) {
+          const tag = info.version ? `v${info.version.replace(/^v/, "")}` : "v0.7.0";
+          setReleaseUrl(`https://github.com/${info.github_repo}/releases/tag/${tag}`);
         }
       })
       .catch(() => {
@@ -257,7 +263,7 @@ export default function LoginPage() {
           </p>
 
           <div className="msf-login-announcement-actions">
-            <a href="https://github.com/scoltzero/msf/releases/tag/v0.7.0" target="_blank" rel="noreferrer">查看完整更新</a>
+            <a href={releaseUrl} target="_blank" rel="noreferrer">查看完整更新</a>
             <button type="button" onClick={hideAnnouncementPermanently}>不再显示</button>
           </div>
         </aside>

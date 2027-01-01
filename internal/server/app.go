@@ -31,6 +31,9 @@ type Options struct {
 	DataDir               string
 	Version               string
 	Build                 BuildInfo
+	ListenHost            string
+	ListenPort            int
+	ServiceName           string
 	RequestProcessRestart func(reason string) error
 }
 
@@ -44,13 +47,19 @@ type BuildInfo struct {
 }
 
 type App struct {
-	DataDir string
-	Version string
-	Build   BuildInfo
-	DB      *sql.DB
-	Secret  []byte
+	DataDir     string
+	Version     string
+	Build       BuildInfo
+	BootID      string
+	ListenHost  string
+	ListenPort  int
+	ServiceName string
+	DB          *sql.DB
+	Secret      []byte
 
 	Services *ServiceManager
+
+	selfUpdateMu sync.Mutex
 
 	monitorMu               sync.Mutex
 	monitorNetworkLast      monitorNetworkSample
@@ -147,6 +156,10 @@ func New(opts Options) (*App, error) {
 		DataDir:               opts.DataDir,
 		Version:               opts.Version,
 		Build:                 opts.Build,
+		BootID:                randomHex(12),
+		ListenHost:            strings.TrimSpace(opts.ListenHost),
+		ListenPort:            opts.ListenPort,
+		ServiceName:           strings.TrimSpace(opts.ServiceName),
 		DB:                    db,
 		telemetry:             newTelemetryHistoryStore(),
 		operations:            newOperationController(),
@@ -195,6 +208,9 @@ func (a *App) BackgroundContext() context.Context {
 // SignalShutdown cancels background loops, active SSE streams, and in-flight
 // assistant or resource tasks so HTTP drain completes promptly on SIGTERM.
 func (a *App) SignalShutdown() {
+	if a.Services != nil {
+		a.Services.MarkShuttingDown()
+	}
 	if a.bgCancel != nil {
 		a.bgCancel()
 	}
@@ -419,31 +435,40 @@ func requestMutatesState(r *http.Request) bool {
 	}
 }
 
+func (a *App) isSteadyStateActivated() bool {
+	return a.IsInitialized() && a.setting(setupActivatedSettingKey, "") == "true"
+}
+
 func (a *App) publicAPI(path string) bool {
-	public := []string{
+	alwaysPublic := []string{
 		"/api/v1/version",
 		"/api/v1/setup/check",
-		"/api/v1/setup/system-info",
-		"/api/v1/setup/network-interfaces",
-		"/api/v1/setup/privilege",
-		"/api/v1/setup/preflight",
-		"/api/v1/setup/initialize",
-		"/api/v1/setup/activate",
 		"/api/v1/setup/reset/status",
 		"/api/v1/auth/login",
 		"/api/v1/auth/refresh",
 		"/api/v1/license-activation/status",
 		"/api/v1/license-activation/hardware-fingerprint",
 	}
-	for _, p := range public {
+	for _, p := range alwaysPublic {
 		if path == p {
 			return true
 		}
 	}
-	if path == "/api/v1/system/dns-benchmark" {
+	if path == "/api/v1/setup/initialize" || path == "/api/v1/system/dns-benchmark" {
 		return !a.IsInitialized()
 	}
-	return strings.HasPrefix(path, "/api/v1/setup/download/")
+	switch path {
+	case "/api/v1/setup/system-info",
+		"/api/v1/setup/network-interfaces",
+		"/api/v1/setup/privilege",
+		"/api/v1/setup/preflight",
+		"/api/v1/setup/activate":
+		return !a.isSteadyStateActivated()
+	}
+	if strings.HasPrefix(path, "/api/v1/setup/download/") {
+		return !a.isSteadyStateActivated()
+	}
+	return false
 }
 
 func (a *App) registerRoutes(mux *http.ServeMux) {
@@ -579,11 +604,18 @@ func (a *App) registerRoutes(mux *http.ServeMux) {
 	a.registerStatic(mux)
 }
 
+func (a *App) EffectiveGitHubRepo() string {
+	owner, repo := effectiveGitHubRepo()
+	return owner + "/" + repo
+}
+
 func (a *App) handleVersion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data": map[string]any{
 			"version":       a.Version,
+			"boot_id":       a.BootID,
+			"github_repo":   a.EffectiveGitHubRepo(),
 			"go_version":    runtime.Version(),
 			"platform":      runtime.GOOS + "/" + runtime.GOARCH,
 			"build_time":    a.Build.BuildTime,

@@ -1915,7 +1915,7 @@ func proxyJSON(url string, dst any) bool {
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseResponseBody(resp.Body)
 	if resp.StatusCode >= 300 {
 		return false
 	}
@@ -1928,7 +1928,7 @@ func proxyText(url string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseResponseBody(resp.Body)
 	if resp.StatusCode >= 300 {
 		return "", false
 	}

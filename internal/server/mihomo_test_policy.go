@@ -124,11 +124,45 @@ func (a *App) renderMihomoRuntimeTestPolicy(content string, policy mihomoTestURL
 	return string(b), err
 }
 
+func normalizeLegacyMihomoRuntimeRoutingMark(content string) string {
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil || doc == nil {
+		return content
+	}
+	if tun, ok := doc["tun"].(map[string]any); ok && boolMapValue(tun, "enable", false) {
+		return content
+	}
+	if intMapValue(doc, "routing-mark", 0) != 1 {
+		return content
+	}
+	return replaceLegacyRoutingMarkOne(content)
+}
+
+func replaceLegacyRoutingMarkOne(content string) string {
+	lines := strings.SplitAfter(content, "\n")
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+			continue
+		}
+		if trimmed == "routing-mark: 1" || strings.HasPrefix(trimmed, "routing-mark: 1 ") || strings.HasPrefix(trimmed, "routing-mark: 1\t") || strings.HasPrefix(trimmed, "routing-mark: 1#") {
+			lines[i] = strings.Replace(line, "routing-mark: 1", fmt.Sprintf("routing-mark: %d", defaultMihomoRoutingMark), 1)
+			changed = true
+		}
+	}
+	if !changed {
+		return content
+	}
+	return strings.Join(lines, "")
+}
+
 func (a *App) prepareMihomoRuntimeConfig() error {
 	content, err := a.readTextFile(mihomoActiveConfigRelPath)
 	if err != nil {
 		return err
 	}
+	content = normalizeLegacyMihomoRuntimeRoutingMark(content)
 	rendered, err := a.renderMihomoRuntimeTestPolicy(content, a.mihomoTestURLSettings())
 	if err != nil {
 		return err

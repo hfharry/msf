@@ -161,6 +161,13 @@ func (a *App) buildSetupPreflight(ctx context.Context, targetTimezone string, au
 		}
 		result.Warnings = append(result.Warnings, fmt.Sprintf("%s/%d 已被占用：%s", item.Protocol, item.Port, item.Service))
 	}
+	if runtime.GOOS == "linux" && !IsDockerRuntime() {
+		if sysctlInfo := inspectLinuxGatewaySysctls(SetupConfig{LinuxProxyMode: proxyMode, EnableIPv6: true}); sysctlInfo != nil {
+			if warnings, ok := sysctlInfo["warnings"].([]string); ok {
+				result.Warnings = append(result.Warnings, warnings...)
+			}
+		}
+	}
 	result.Success = !result.Blocking
 	return result
 }

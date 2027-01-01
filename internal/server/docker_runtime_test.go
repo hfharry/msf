@@ -119,7 +119,7 @@ func TestDockerRuntimeDefaultsToTunGeneratedConfig(t *testing.T) {
 			t.Fatalf("docker tun custom template missing %q:\n%s", want, template)
 		}
 	}
-	for _, unexpected := range []string{"redir-port: 7877", "tproxy-port: 7896", "routing-mark: 1"} {
+	for _, unexpected := range []string{"redir-port: 7877", "tproxy-port: 7896", "routing-mark: 255", "routing-mark: 1"} {
 		if strings.Contains(template, unexpected) {
 			t.Fatalf("docker tun custom template should not contain %q:\n%s", unexpected, template)
 		}
@@ -297,7 +297,7 @@ func TestLinuxNFTGeneratedConfigKeepsTransparentProxyDefaults(t *testing.T) {
 	}
 	assertValidYAML(t, mihomo)
 	text := string(mihomo)
-	for _, want := range []string{"redir-port: 7877", "tproxy-port: 7896", "routing-mark: 1", "tun:", "enable: false"} {
+	for _, want := range []string{"redir-port: 7877", "tproxy-port: 7896", "routing-mark: 255", "tun:", "enable: false"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("linux nft mihomo config missing %q:\n%s", want, text)
 		}

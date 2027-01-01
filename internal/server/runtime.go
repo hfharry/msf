@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"runtime"
 	"strings"
 )
@@ -52,6 +53,11 @@ func (a *App) RestoreConfiguredRuntime(ctx context.Context) RuntimeRestoreReport
 	if err := a.migrateLegacyMosDNSConfig(); err != nil {
 		a.configApplyMu.Unlock()
 		report.Errors = append(report.Errors, "failed to migrate legacy MosDNS entries: "+err.Error())
+		return report
+	}
+	if err := a.migrateLegacyGeneratedMihomoRoutingMark(cfg); err != nil {
+		a.configApplyMu.Unlock()
+		report.Errors = append(report.Errors, "failed to migrate legacy Mihomo routing-mark: "+err.Error())
 		return report
 	}
 	migrated, err := a.migrateSetupProxyModeForRuntime(&cfg)
@@ -113,6 +119,19 @@ func (a *App) RestoreConfiguredRuntime(ctx context.Context) RuntimeRestoreReport
 	}
 	report.Errors = append(report.Errors, a.Services.StartEnabled(ctx)...)
 	report.Services = a.Services.List()
+	mihomoRequired := a.setting(serviceDesiredKey("mihomo"), "") == "true"
+	mosdnsRequired := cfg.AutoSetDNS && a.setting(serviceDesiredKey("mosdns"), "") == "true"
+	mihomoDown := mihomoRequired && !a.Services.Status("mihomo").Running
+	mosdnsDown := mosdnsRequired && !a.Services.Status("mosdns").Running
+	if (shouldRestoreNFT(cfg) && mihomoDown) || mosdnsDown {
+		msg := "skipped applying platform network because required managed core failed to start"
+		report.Errors = append(report.Errors, msg)
+		log.Print(msg)
+		if runtime.GOOS == "linux" {
+			report.NFT = a.nftStatus()
+		}
+		return report
+	}
 	if err := applyPlatformNetwork(ctx, a, cfg); err != nil {
 		msg := "failed to restore platform network: " + err.Error()
 		report.Errors = append(report.Errors, msg)
@@ -181,6 +200,9 @@ func (a *App) backfillConfiguredRuntimeDesired() {
 	if a.setting(nftDesiredKey, "") == "" {
 		a.setSetting(nftDesiredKey, boolSetting(shouldRestoreNFT(cfg)))
 	}
+	if a.setting(setupActivatedSettingKey, "") == "" && len(a.setupMissingComponentsForConfig(cfg)) == 0 {
+		a.setSetting(setupActivatedSettingKey, "true")
+	}
 }
 
 func (a *App) latestSetupConfig() (SetupConfig, bool) {
@@ -208,6 +230,25 @@ func boolSetting(ok bool) string {
 		return "true"
 	}
 	return "false"
+}
+
+func (a *App) migrateLegacyGeneratedMihomoRoutingMark(cfg SetupConfig) error {
+	if a.mihomoConfigMode() == "custom" || isTUNProxyMode(cfg.LinuxProxyMode) {
+		return nil
+	}
+	content, err := a.readTextFile(mihomoActiveConfigRelPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	next := normalizeLegacyMihomoRuntimeRoutingMark(content)
+	if next == content {
+		return nil
+	}
+	a.createConfigHistory("mihomo", mihomoActiveConfigRelPath, content, "auto backup before routing-mark migration", "system")
+	return a.writeTextFile(mihomoActiveConfigRelPath, next)
 }
 
 func (a *App) ensureSetupProviderArtifacts(cfg SetupConfig) error {

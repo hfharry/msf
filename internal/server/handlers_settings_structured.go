@@ -56,10 +56,17 @@ func (a *App) handleSettingsStructuredPut(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	genericNFTBypassChanged := false
 	if raw, ok := settingsMap(req["settings"]); ok {
 		if err := a.applyStructuredGenericSettings(raw); err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
+		}
+		if _, hitPorts := raw["network.game_udp_bypass_ports"]; hitPorts {
+			genericNFTBypassChanged = true
+		}
+		if _, hitToggle := raw["network.china_udp_bypass"]; hitToggle {
+			genericNFTBypassChanged = true
 		}
 	}
 	for _, section := range []string{"system", "mosdns", "mihomo", "setup"} {
@@ -167,6 +174,9 @@ func (a *App) handleSettingsStructuredPut(w http.ResponseWriter, r *http.Request
 				return
 			}
 		}
+	}
+	if genericNFTBypassChanged && !setupChanged {
+		_, _ = a.refreshNFTForNetworkSettings(r.Context())
 	}
 	data := a.structuredSettingsPayload()
 	data["restart_required"] = restartRequired

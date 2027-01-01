@@ -25,7 +25,21 @@ const (
 	telemetryHTTPTimeout             = 800 * time.Millisecond
 	telemetryFreshCPUMaxAge          = 2 * time.Second
 	telemetryMosDNSMaxBodyBytes      = 8 << 20
+	telemetryClockJumpThresholdSec   = 5
+	telemetryMosDNS404Backoff        = 30 * time.Second
+	telemetryConnCacheMaxAge         = 1500 * time.Millisecond
+	telemetryHTTPDrainLimitBytes     = 4096
 )
+
+var telemetrySeenMapRebuildThreshold = 50000
+
+type mihomoConnSummaryCache struct {
+	at            time.Time
+	available     bool
+	activeCount   int
+	downloadTotal float64
+	uploadTotal   float64
+}
 
 type systemHistorySample struct {
 	TimestampSec  int64
@@ -60,13 +74,18 @@ type telemetryHistoryStore struct {
 	system []systemHistorySample
 	mihomo []mihomoHistorySample
 
-	mosdnsBuckets        map[int64]*mosdnsTrendBucketAccum
-	mosdnsSeenIDs        map[string]int64
-	mosdnsSeenFP         map[string]mosdnsFPState
-	mosdnsBootstrapped   bool
-	mosdnsAuditPath      string
-	mosdnsLastPoll       time.Time
-	mosdnsLatestEntrySec int64
+	mosdnsSampleMu sync.Mutex
+
+	mosdnsBuckets           map[int64]*mosdnsTrendBucketAccum
+	mosdnsSeenIDs           map[string]int64
+	mosdnsSeenFP            map[string]mosdnsFPState
+	mosdnsBootstrapped      bool
+	mosdnsAuditPath         string
+	mosdnsLastPoll          time.Time
+	mosdnsLatestEntrySec    int64
+	mosdnsAuditBackoffUntil time.Time
+
+	mihomoConnCache mihomoConnSummaryCache
 
 	cpuMu              sync.Mutex
 	cpuCgroupChecked   bool
@@ -126,6 +145,8 @@ func (s *telemetryHistoryStore) reset() {
 	s.mosdnsAuditPath = ""
 	s.mosdnsLastPoll = time.Time{}
 	s.mosdnsLatestEntrySec = 0
+	s.mosdnsAuditBackoffUntil = time.Time{}
+	s.mihomoConnCache = mihomoConnSummaryCache{}
 	s.mu.Unlock()
 
 	s.cpuMu.Lock()
@@ -144,6 +165,21 @@ func (s *telemetryHistoryStore) recordSystem(sample systemHistorySample) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if n := len(s.system); n > 0 {
+		if sample.TimestampSec < s.system[n-1].TimestampSec-telemetryClockJumpThresholdSec {
+			// Wall clock jumped backward (e.g. NTP sync on RTC-less ARM64):
+			// evict future-stranded samples so new samples advance the window.
+			maxAllowed := sample.TimestampSec + telemetryClockJumpThresholdSec
+			keep := s.system[:0]
+			for _, existing := range s.system {
+				if existing.TimestampSec <= maxAllowed {
+					keep = append(keep, existing)
+				}
+			}
+			s.system = keep
+			n = len(s.system)
+		}
+	}
 	if n := len(s.system); n > 0 {
 		if s.system[n-1].TimestampSec == sample.TimestampSec {
 			s.system[n-1] = sample
@@ -229,6 +265,19 @@ func (s *telemetryHistoryStore) recordMihomo(sample mihomoHistorySample) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if n := len(s.mihomo); n > 0 {
+		jumpMs := int64(telemetryClockJumpThresholdSec) * 1000
+		if sample.TimestampMs < s.mihomo[n-1].TimestampMs-jumpMs {
+			maxAllowed := sample.TimestampMs + jumpMs
+			keep := s.mihomo[:0]
+			for _, existing := range s.mihomo {
+				if existing.TimestampMs <= maxAllowed {
+					keep = append(keep, existing)
+				}
+			}
+			s.mihomo = keep
+		}
+	}
 	if n := len(s.mihomo); n > 0 {
 		if s.mihomo[n-1].TimestampMs == sample.TimestampMs {
 			s.mihomo[n-1] = sample
@@ -429,6 +478,97 @@ func (a *App) sampleBackgroundCPUPercent(now time.Time) float64 {
 	return value
 }
 
+func drainAndCloseResponseBody(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, telemetryHTTPDrainLimitBytes))
+	_ = body.Close()
+}
+
+func (s *telemetryHistoryStore) storeMihomoConnSummary(now time.Time, available bool, activeCount int, downloadTotal, uploadTotal float64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.mihomoConnCache = mihomoConnSummaryCache{
+		at:            now,
+		available:     available,
+		activeCount:   activeCount,
+		downloadTotal: downloadTotal,
+		uploadTotal:   uploadTotal,
+	}
+	s.mu.Unlock()
+}
+
+func (s *telemetryHistoryStore) freshMihomoConnSummary(now time.Time, maxAge time.Duration) (available bool, activeCount int, downloadTotal float64, uploadTotal float64, ok bool) {
+	if s == nil {
+		return false, 0, 0, 0, false
+	}
+	s.mu.RLock()
+	c := s.mihomoConnCache
+	s.mu.RUnlock()
+	if c.at.IsZero() || now.Sub(c.at) > maxAge || now.Before(c.at.Add(-time.Duration(telemetryClockJumpThresholdSec)*time.Second)) {
+		return false, 0, 0, 0, false
+	}
+	return c.available, c.activeCount, c.downloadTotal, c.uploadTotal, true
+}
+
+func (s *telemetryHistoryStore) compactMosDNSSeenMapsLocked(cutoffSec, maxFutureSec int64) {
+	for id, sec := range s.mosdnsSeenIDs {
+		if sec < cutoffSec || (maxFutureSec > 0 && sec > maxFutureSec) {
+			delete(s.mosdnsSeenIDs, id)
+		}
+	}
+	for fp, state := range s.mosdnsSeenFP {
+		if state.bucketEndSec < cutoffSec || (maxFutureSec > 0 && state.bucketEndSec > maxFutureSec) {
+			delete(s.mosdnsSeenFP, fp)
+		}
+	}
+	limit := telemetrySeenMapRebuildThreshold
+	if limit <= 0 {
+		limit = 50000
+	}
+	if len(s.mosdnsSeenIDs) > limit {
+		type idEntry struct {
+			id  string
+			sec int64
+		}
+		entries := make([]idEntry, 0, len(s.mosdnsSeenIDs))
+		for id, sec := range s.mosdnsSeenIDs {
+			entries = append(entries, idEntry{id: id, sec: sec})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].sec > entries[j].sec })
+		if len(entries) > limit {
+			entries = entries[:limit]
+		}
+		rebuilt := make(map[string]int64, len(entries))
+		for _, e := range entries {
+			rebuilt[e.id] = e.sec
+		}
+		s.mosdnsSeenIDs = rebuilt
+	}
+	if len(s.mosdnsSeenFP) > limit {
+		type fpEntry struct {
+			fp    string
+			state mosdnsFPState
+		}
+		entries := make([]fpEntry, 0, len(s.mosdnsSeenFP))
+		for fp, st := range s.mosdnsSeenFP {
+			entries = append(entries, fpEntry{fp: fp, state: st})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].state.bucketEndSec > entries[j].state.bucketEndSec })
+		if len(entries) > limit {
+			entries = entries[:limit]
+		}
+		rebuilt := make(map[string]mosdnsFPState, len(entries))
+		for _, e := range entries {
+			rebuilt[e.fp] = e.state
+		}
+		s.mosdnsSeenFP = rebuilt
+	}
+}
+
 func (a *App) fetchMihomoConnectionsSummaryWithClient(client *http.Client) (available bool, activeCount int, downloadTotal float64, uploadTotal float64) {
 	if client == nil {
 		client = &http.Client{Timeout: telemetryHTTPTimeout}
@@ -444,7 +584,7 @@ func (a *App) fetchMihomoConnectionsSummaryWithClient(client *http.Client) (avai
 	if err != nil {
 		return false, 0, 0, 0
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseResponseBody(resp.Body)
 	if resp.StatusCode >= 300 {
 		return false, 0, 0, 0
 	}
@@ -452,11 +592,15 @@ func (a *App) fetchMihomoConnectionsSummaryWithClient(client *http.Client) (avai
 	if err != nil || len(body) == 0 {
 		return false, 0, 0, 0
 	}
-	var raw map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
+	var payload struct {
+		DownloadTotal float64           `json:"downloadTotal"`
+		UploadTotal   float64           `json:"uploadTotal"`
+		Connections   []json.RawMessage `json:"connections"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
 		return false, 0, 0, 0
 	}
-	return true, len(anySlice(raw["connections"])), numericMapValue(raw, "downloadTotal"), numericMapValue(raw, "uploadTotal")
+	return true, len(payload.Connections), payload.DownloadTotal, payload.UploadTotal
 }
 
 func (a *App) sampleLiveSystemHistoryPoint(now time.Time) map[string]any {
@@ -520,6 +664,7 @@ func (a *App) sampleTelemetryOnce(now time.Time) {
 	go func() {
 		defer wg.Done()
 		available, conns, downTotal, upTotal := a.fetchMihomoConnectionsSummaryWithClient(a.telemetry.httpClient)
+		a.telemetry.storeMihomoConnSummary(now, available, conns, downTotal, upTotal)
 		mihomoAvailable = available
 		mihomoConns = conns
 		mihomoDownTotal = downTotal
@@ -579,17 +724,22 @@ var mosdnsAuditCandidatePaths = []string{
 	"/plugins/query_log/get",
 }
 
-func (a *App) fetchMosDNSAuditTrendRaw(limit int) ([]map[string]any, string, bool) {
+func (a *App) fetchMosDNSAuditTrendRaw(limit int, now time.Time) ([]map[string]any, string, bool) {
 	s := a.telemetry
 	s.mu.RLock()
 	cachedPath := s.mosdnsAuditPath
+	backoffUntil := s.mosdnsAuditBackoffUntil
 	s.mu.RUnlock()
+	if !backoffUntil.IsZero() && now.Before(backoffUntil) {
+		return nil, "", false
+	}
 
 	candidates := mosdnsAuditCandidatePaths
 	if cachedPath != "" {
 		candidates = append([]string{cachedPath}, mosdnsAuditCandidatePaths...)
 	}
 	seen := make(map[string]struct{}, len(candidates))
+	allHTTPRejected := true
 	for _, path := range candidates {
 		if _, dup := seen[path]; dup {
 			continue
@@ -598,11 +748,20 @@ func (a *App) fetchMosDNSAuditTrendRaw(limit int) ([]map[string]any, string, boo
 		endpoint := a.mosDNSAPIURL(fmt.Sprintf("%s?limit=%d", path, limit))
 		rows, ok, dialFailed := fetchMosDNSAuditJSONRows(s.httpClient, endpoint)
 		if dialFailed {
+			allHTTPRejected = false
 			return nil, "", false
 		}
 		if ok {
+			s.mu.Lock()
+			s.mosdnsAuditBackoffUntil = time.Time{}
+			s.mu.Unlock()
 			return rows, path, true
 		}
+	}
+	if allHTTPRejected {
+		s.mu.Lock()
+		s.mosdnsAuditBackoffUntil = now.Add(telemetryMosDNS404Backoff)
+		s.mu.Unlock()
 	}
 	return nil, "", false
 }
@@ -621,7 +780,7 @@ func fetchMosDNSAuditJSONRows(client *http.Client, endpoint string) ([]map[strin
 		}
 		return nil, false, true
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseResponseBody(resp.Body)
 	if resp.StatusCode >= 300 {
 		return nil, false, false
 	}
@@ -673,7 +832,21 @@ func (a *App) sampleMosDNSTrend(now time.Time) {
 		return
 	}
 	s := a.telemetry
+	s.mosdnsSampleMu.Lock()
+	defer s.mosdnsSampleMu.Unlock()
+
+	maxFutureSec := now.Unix() + telemetryClockJumpThresholdSec
 	s.mu.Lock()
+	if s.mosdnsLatestEntrySec > maxFutureSec {
+		// Wall clock jumped backward past previously recorded MosDNS timestamps.
+		s.mosdnsLatestEntrySec = 0
+		for sec := range s.mosdnsBuckets {
+			if sec > maxFutureSec {
+				delete(s.mosdnsBuckets, sec)
+			}
+		}
+		s.compactMosDNSSeenMapsLocked(now.Unix()-telemetryHistoryRetentionSeconds-telemetryMosDNSMarginSeconds, maxFutureSec)
+	}
 	bootstrapped := s.mosdnsBootstrapped
 	prevLatestSec := s.mosdnsLatestEntrySec
 	s.mosdnsLastPoll = now
@@ -683,14 +856,17 @@ func (a *App) sampleMosDNSTrend(now time.Time) {
 	if !bootstrapped {
 		limit = telemetryMosDNSBootstrapLimit
 	}
-	rows, workingPath, ok := a.fetchMosDNSAuditTrendRaw(limit)
+	rows, workingPath, ok := a.fetchMosDNSAuditTrendRaw(limit, now)
 	if !ok {
 		return
 	}
 	if bootstrapped && len(rows) >= telemetryMosDNSPollLimit && prevLatestSec > 0 {
 		oldestSec := int64(0)
+		hitKnown := false
+		s.mu.RLock()
 		for _, row := range rows {
-			t, valid := parseTelemetryTimestamp(rowRawTimeValue(row))
+			rawTime := rowRawTimeValue(row)
+			t, valid := parseTelemetryTimestamp(rawTime)
 			if !valid {
 				continue
 			}
@@ -698,9 +874,30 @@ func (a *App) sampleMosDNSTrend(now time.Time) {
 			if oldestSec == 0 || sec < oldestSec {
 				oldestSec = sec
 			}
+			if !hitKnown {
+				explicitID := firstString(row, "trace_id", "id")
+				if strings.HasPrefix(explicitID, "log-") {
+					explicitID = ""
+				}
+				if explicitID != "" {
+					if _, seen := s.mosdnsSeenIDs[explicitID]; seen {
+						hitKnown = true
+					}
+				} else {
+					durationMs := firstFloat(row, "duration_ms", "elapsed_ms", "cost_ms", "latency_ms", "duration", "elapsed", "cost")
+					queryName := firstString(row, "query_name", "query", "domain", "qname", "name", "host")
+					clientIP := firstString(row, "client_ip", "client", "client_addr", "remote_addr", "src")
+					queryType := strings.ToUpper(firstString(row, "query_type", "qtype", "type"))
+					fp := fmt.Sprintf("%s|%s|%s|%s|%.4f", fmtAny(rawTime), queryName, clientIP, queryType, durationMs)
+					if _, seen := s.mosdnsSeenFP[fp]; seen {
+						hitKnown = true
+					}
+				}
+			}
 		}
-		if oldestSec >= prevLatestSec {
-			if burstRows, burstPath, burstOK := a.fetchMosDNSAuditTrendRaw(telemetryMosDNSBurstLimit); burstOK {
+		s.mu.RUnlock()
+		if !hitKnown && oldestSec >= prevLatestSec {
+			if burstRows, burstPath, burstOK := a.fetchMosDNSAuditTrendRaw(telemetryMosDNSBurstLimit, now); burstOK {
 				rows = burstRows
 				workingPath = burstPath
 			}
@@ -727,6 +924,9 @@ func (a *App) sampleMosDNSTrend(now time.Time) {
 			continue
 		}
 		entrySec := t.Unix()
+		if entrySec > maxFutureSec {
+			continue
+		}
 		if entrySec > latestSec {
 			latestSec = entrySec
 		}
@@ -762,7 +962,7 @@ func (a *App) sampleMosDNSTrend(now time.Time) {
 	if workingPath != "" {
 		s.mosdnsAuditPath = workingPath
 	}
-	if latestSec > s.mosdnsLatestEntrySec {
+	if latestSec > s.mosdnsLatestEntrySec && latestSec <= maxFutureSec {
 		s.mosdnsLatestEntrySec = latestSec
 	}
 	addToBucket := func(bucketEndSec int64, durationMs float64) {
@@ -798,20 +998,11 @@ func (a *App) sampleMosDNSTrend(now time.Time) {
 		}
 	}
 	for sec := range s.mosdnsBuckets {
-		if sec < cutoffSec {
+		if sec < cutoffSec || sec > maxFutureSec {
 			delete(s.mosdnsBuckets, sec)
 		}
 	}
-	for id, sec := range s.mosdnsSeenIDs {
-		if sec < cutoffSec {
-			delete(s.mosdnsSeenIDs, id)
-		}
-	}
-	for fp, state := range s.mosdnsSeenFP {
-		if state.bucketEndSec < cutoffSec {
-			delete(s.mosdnsSeenFP, fp)
-		}
-	}
+	s.compactMosDNSSeenMapsLocked(cutoffSec, maxFutureSec)
 }
 
 func rowRawTimeValue(row map[string]any) any {
@@ -904,13 +1095,18 @@ func (a *App) startTelemetryHistoryLoop() {
 	stopCh := a.telemetry.stopCh
 	a.telemetry.loopMu.Unlock()
 
+	bgDone := a.BackgroundContext().Done()
+	a.bgWG.Add(1)
 	go func() {
+		defer a.bgWG.Done()
 		a.sampleTelemetryOnce(time.Now())
 		ticker := time.NewTicker(telemetryHistoryInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-stopCh:
+				return
+			case <-bgDone:
 				return
 			case now := <-ticker.C:
 				a.sampleTelemetryOnce(now)

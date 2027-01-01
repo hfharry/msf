@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	msfSessionCookieName = "msf_session"
-	loginMaxFailures     = 5
-	loginFailureWindow   = 5 * time.Minute
-	loginBlockDuration   = 60 * time.Second
+	msfSessionCookieName   = "msf_session"
+	loginMaxFailures       = 5
+	loginFailureWindow     = 5 * time.Minute
+	loginBlockDuration     = 60 * time.Second
+	maxLoginAttemptEntries = 4096
 )
 
 type loginAttemptState struct {
@@ -86,7 +87,7 @@ func (a *App) authenticateRequest(r *http.Request) (*AuthIdentity, error) {
 func (a *App) authenticateJWT(tokenStr string) (*AuthIdentity, error) {
 	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(token *jwt.Token) (any, error) {
 		return a.currentSecret(), nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 	if err != nil || !token.Valid {
 		return nil, errors.New("invalid jwt")
 	}
@@ -97,6 +98,9 @@ func (a *App) authenticateJWT(tokenStr string) (*AuthIdentity, error) {
 	u, err := a.userByID(claims.UserID)
 	if err != nil {
 		return nil, err
+	}
+	if !u.IsActive {
+		return nil, errors.New("user is disabled")
 	}
 	if claims.AuthVersion != u.AuthVersion {
 		return nil, errors.New("session has been invalidated")
@@ -128,6 +132,9 @@ func (a *App) authenticateAPIToken(token string) (*AuthIdentity, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !u.IsActive {
+		return nil, errors.New("user is disabled")
+	}
 	return &AuthIdentity{User: u, AuthType: "api_token", TokenID: tokenID, TokenScope: normalizeTokenScope(scope)}, nil
 }
 
@@ -152,12 +159,27 @@ func tokenHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func uiIdentityAllowed(identity *AuthIdentity) bool {
+	if identity == nil || identity.User == nil || !identity.User.IsActive {
+		return false
+	}
+	role := strings.ToLower(strings.TrimSpace(identity.User.Role))
+	if role != "admin" && role != "operator" {
+		return false
+	}
+	if identity.AuthType == "api_token" {
+		scope := normalizeTokenScope(identity.TokenScope)
+		return scope == "admin" || scope == "operate"
+	}
+	return true
+}
+
 func (a *App) isUIRequestAuthenticated(r *http.Request) bool {
-	if _, err := a.authenticateRequest(r); err == nil {
+	if identity, err := a.authenticateRequest(r); err == nil && uiIdentityAllowed(identity) {
 		return true
 	}
 	if cookie, err := r.Cookie(msfSessionCookieName); err == nil && cookie.Value != "" {
-		if _, err := a.authenticateJWT(cookie.Value); err == nil {
+		if identity, err := a.authenticateJWT(cookie.Value); err == nil && uiIdentityAllowed(identity) {
 			return true
 		}
 	}
@@ -210,7 +232,33 @@ func (a *App) recordLoginFailure(key string, now time.Time) {
 		a.loginAttempts = make(map[string]*loginAttemptState)
 	}
 	st := a.loginAttempts[key]
-	if st == nil || now.Sub(st.windowStart) > loginFailureWindow {
+	if st == nil {
+		if len(a.loginAttempts) >= maxLoginAttemptEntries {
+			for k, existing := range a.loginAttempts {
+				if !now.Before(existing.blockedUntil) && now.Sub(existing.windowStart) > loginFailureWindow {
+					delete(a.loginAttempts, k)
+				}
+			}
+			for len(a.loginAttempts) >= maxLoginAttemptEntries {
+				var oldestKey string
+				var oldestTime time.Time
+				first := true
+				for k, existing := range a.loginAttempts {
+					if first || existing.windowStart.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = existing.windowStart
+						first = false
+					}
+				}
+				if oldestKey == "" {
+					break
+				}
+				delete(a.loginAttempts, oldestKey)
+			}
+		}
+		st = &loginAttemptState{windowStart: now}
+		a.loginAttempts[key] = st
+	} else if now.Sub(st.windowStart) > loginFailureWindow {
 		st = &loginAttemptState{windowStart: now}
 		a.loginAttempts[key] = st
 	}
@@ -218,6 +266,14 @@ func (a *App) recordLoginFailure(key string, now time.Time) {
 	if st.failures >= loginMaxFailures {
 		st.blockedUntil = now.Add(loginBlockDuration)
 	}
+}
+
+func (a *App) userLockedUntil(userID int64) (time.Time, bool) {
+	var locked nullableTime
+	if err := a.DB.QueryRow(`select locked_until from users where id=? and deleted_at is null`, userID).Scan(&locked); err != nil || !locked.Valid {
+		return time.Time{}, false
+	}
+	return locked.Time, true
 }
 
 func (a *App) clearLoginFailures(key string) {
@@ -245,6 +301,10 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil || !u.IsActive {
 		a.recordLoginFailure(limitKey, now)
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "用户名或密码错误")
+		return
+	}
+	if lockedUntil, ok := a.userLockedUntil(u.ID); ok && now.Before(lockedUntil) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "登录失败次数过多，请稍后再试")
 		return
 	}
 	if !passwordMatches(hash, req.Password) {
@@ -323,6 +383,10 @@ func (a *App) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	u, err := a.userByID(userID)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "user not found")
+		return
+	}
+	if !u.IsActive {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "user is disabled")
 		return
 	}
 	if refreshAuthVersion != u.AuthVersion {
@@ -458,7 +522,9 @@ func operatorAllows(method, path string) bool {
 		"/api/v1/audit-logs",
 		"/api/v1/api-tokens",
 		"/api/v1/settings",
-		"/api/v1/setup/reset",
+		"/api/v1/setup",
+		"/api/v1/assistant",
+		"/api/v1/github/accelerators",
 		"/api/v1/license-activation/activate",
 		"/api/v1/license-activation/deactivate",
 		"/api/v1/license-activation/refresh",
@@ -467,6 +533,15 @@ func operatorAllows(method, path string) bool {
 		if strings.HasPrefix(path, prefix) {
 			return false
 		}
+	}
+	if strings.HasPrefix(path, "/api/v1/update") {
+		return method == http.MethodGet && (path == "/api/v1/update/status" || path == "/api/v1/update/releases")
+	}
+	if strings.HasPrefix(path, "/api/v1/component-updates") {
+		if method != http.MethodGet || strings.HasSuffix(path, "/config") {
+			return false
+		}
+		return true
 	}
 	if strings.HasPrefix(path, "/api/v1/history/") && (method == http.MethodPost || method == http.MethodDelete) {
 		return false
@@ -497,16 +572,15 @@ func viewerAllows(method, path string) bool {
 		strings.HasPrefix(path, "/api/v1/services") ||
 		strings.HasPrefix(path, "/api/v1/logs") ||
 		strings.HasPrefix(path, "/api/v1/events/logs") ||
-		strings.HasPrefix(path, "/api/v1/config") ||
-		strings.HasPrefix(path, "/api/v1/history") ||
 		strings.HasPrefix(path, "/api/v1/mosdns") ||
 		strings.HasPrefix(path, "/api/v1/mihomo") ||
 		strings.HasPrefix(path, "/api/v1/network/runtime") ||
 		strings.HasPrefix(path, "/api/v1/network/info") ||
 		strings.HasPrefix(path, "/api/v1/netlink/nftables/status") ||
 		strings.HasPrefix(path, "/api/v1/system/diagnostics") ||
-		strings.HasPrefix(path, "/api/v1/update") ||
-		strings.HasPrefix(path, "/api/v1/component-updates")
+		strings.HasPrefix(path, "/api/v1/update/status") ||
+		strings.HasPrefix(path, "/api/v1/update/releases") ||
+		(strings.HasPrefix(path, "/api/v1/component-updates") && !strings.HasSuffix(path, "/config"))
 }
 
 func normalizeTokenScope(scope string) string {

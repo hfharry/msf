@@ -19,6 +19,8 @@ const (
 	retentionAuditKeep          = 20000
 	retentionAuditDays          = 90
 	retentionUpdatesKeep        = 2
+	retentionBackupsKeep        = 20
+	retentionAssistantDays      = 30
 	retentionRefreshTokenDays   = 7
 	retentionInterval           = 24 * time.Hour
 )
@@ -30,7 +32,73 @@ func (a *App) applyRetentionPolicies() {
 	a.pruneConfigHistories()
 	a.pruneAuditLogs()
 	a.pruneRefreshTokens()
+	a.pruneAssistantArtifacts()
 	a.pruneUpdateArtifacts()
+	a.pruneBackupArchives()
+	a.checkpointWALPassive()
+}
+
+func (a *App) pruneAssistantArtifacts() {
+	cutoff := time.Now().AddDate(0, 0, -retentionAssistantDays)
+	if _, err := a.DB.Exec(`delete from assistant_tool_runs where status in ('completed','failed','error','stopped','rejected','expired','cancelled') and created_at < ?`, cutoff); err != nil {
+		log.Printf("prune assistant_tool_runs: %v", err)
+	}
+	if _, err := a.DB.Exec(`delete from assistant_pending_actions where status in ('completed','failed','error','stopped','rejected','expired','cancelled','approved') and coalesce(decided_at, expires_at, created_at) < ?`, cutoff); err != nil {
+		log.Printf("prune assistant_pending_actions: %v", err)
+	}
+	if _, err := a.DB.Exec(`delete from assistant_runtime_checkpoints where status != 'active' and coalesce(updated_at, expires_at, created_at) < ?`, cutoff); err != nil {
+		log.Printf("prune assistant_runtime_checkpoints: %v", err)
+	}
+	if _, err := a.DB.Exec(`delete from assistant_sessions where status in ('idle','completed','failed','error','stopped') and updated_at < ?`, cutoff); err != nil {
+		log.Printf("prune assistant_sessions: %v", err)
+	}
+}
+
+func (a *App) pruneBackupArchives() {
+	backupDir := filepath.Join(a.DataDir, "backups")
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		return
+	}
+	type backupItem struct {
+		name    string
+		modTime time.Time
+	}
+	var items []backupItem
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".zip") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		items = append(items, backupItem{name: entry.Name(), modTime: info.ModTime()})
+	}
+	if len(items) <= retentionBackupsKeep {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].modTime.Equal(items[j].modTime) {
+			return items[i].name < items[j].name
+		}
+		return items[i].modTime.Before(items[j].modTime)
+	})
+	for _, item := range items[:len(items)-retentionBackupsKeep] {
+		target := filepath.Join(backupDir, item.name)
+		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+			log.Printf("prune backup archive %s: %v", target, err)
+		}
+	}
+}
+
+func (a *App) checkpointWALPassive() {
+	if a == nil || a.DB == nil {
+		return
+	}
+	if _, err := a.DB.Exec(`PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
+		log.Printf("wal_checkpoint passive: %v", err)
+	}
 }
 
 func (a *App) pruneRefreshTokens() {
