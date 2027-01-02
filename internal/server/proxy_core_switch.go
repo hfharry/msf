@@ -259,6 +259,13 @@ func (a *App) validateSingBoxRuntimeConfig(ctx context.Context) error {
 		}
 		return fmt.Errorf("%s", msg)
 	}
+	if a.singboxConfigMode() == "custom" {
+		if rel := strings.TrimSpace(a.setting(singboxAppliedUserConfigKey, "")); rel != "" {
+			if raw, readErr := a.readTextFile(rel); readErr == nil && strings.TrimSpace(raw) != "" {
+				a.saveLastGoodSingBoxCustom(rel, raw)
+			}
+		}
+	}
 	return nil
 }
 

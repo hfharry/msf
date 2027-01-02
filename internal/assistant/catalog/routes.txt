@@ -341,6 +341,7 @@ POST /api/v1/sing-box/start
 POST /api/v1/sing-box/stop
 POST /api/v1/sing-box/user-configs
 POST /api/v1/sing-box/user-configs/apply
+POST /api/v1/sing-box/user-configs/save-and-apply
 POST /api/v1/sing-box/validate
 POST /api/v1/sing-box/version
 POST /api/v1/singbox/compile-preview
@@ -353,6 +354,7 @@ POST /api/v1/singbox/start
 POST /api/v1/singbox/stop
 POST /api/v1/singbox/user-configs
 POST /api/v1/singbox/user-configs/apply
+POST /api/v1/singbox/user-configs/save-and-apply
 POST /api/v1/singbox/validate
 POST /api/v1/singbox/version
 POST /api/v1/system/diagnostics/run
