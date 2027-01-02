@@ -147,6 +147,16 @@ install -m 0755 "$BIN_SRC" "$BIN_TMP"
 
 if command -v systemctl >/dev/null 2>&1 && [ -d "$SYSTEMD_RUN_DIR" ]; then
   USE_SYSTEMD="1"
+  if systemctl is-enabled "$SERVICE_NAME" >/dev/null 2>&1; then
+    WAS_ENABLED="1"
+  fi
+  if systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+    WAS_ACTIVE="1"
+  fi
+  if [ "$START_SERVICE" = "0" ] && [ "$WAS_ACTIVE" = "1" ]; then
+    echo "error: service $SERVICE_NAME is currently active; stop it first or omit --no-start so live database migration is never executed alongside a running daemon" >&2
+    exit 1
+  fi
   # Validate database and layout migration against an isolated snapshot BEFORE
   # touching or stopping any live service so rejected migrations leave the
   # running PID, unit, and executable untouched.
@@ -181,12 +191,6 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 EOF
   chmod 0644 "$UNIT_TMP"
-  if systemctl is-enabled "$SERVICE_NAME" >/dev/null 2>&1; then
-    WAS_ENABLED="1"
-  fi
-  if systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
-    WAS_ACTIVE="1"
-  fi
   if [ -e "$SERVICE_PATH" ] || [ -L "$SERVICE_PATH" ]; then
     cp -p "$SERVICE_PATH" "$UNIT_BAK"
     HAD_UNIT="1"
@@ -203,13 +207,26 @@ if [ -e "$BIN_DEST" ] || [ -L "$BIN_DEST" ]; then
   HAD_BIN="1"
 fi
 
+if [ "$USE_SYSTEMD" = "1" ] && [ "$WAS_ACTIVE" = "1" ]; then
+  # Stop the old daemon and verify it actually exited BEFORE mutating the live
+  # SQLite database or replacing the installed executable.
+  if ! systemctl stop "$SERVICE_NAME"; then
+    echo "error: failed to stop active service $SERVICE_NAME before upgrade; aborting without modifying live database or binary" >&2
+    exit 1
+  fi
+  stop_pid="$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)"
+  if [ -n "$stop_pid" ] && [ "$stop_pid" != "0" ]; then
+    echo "error: service $SERVICE_NAME still has active MainPID=$stop_pid after stop; aborting upgrade" >&2
+    exit 1
+  fi
+  if systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
+    echo "error: service $SERVICE_NAME is still active after stop; aborting upgrade" >&2
+    exit 1
+  fi
+fi
+
 ROLLBACK_NEEDED="1"
 if [ "$USE_SYSTEMD" = "1" ]; then
-  # Stop the old daemon before applying the live SQLite migration so no live
-  # process holds -wal/-shm open during DDL or snapshot rollback.
-  if [ "$START_SERVICE" = "1" ] && [ "$WAS_ACTIVE" = "1" ]; then
-    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
-  fi
   "$BIN_TMP" migrate --config "$DATA_DIR"
 fi
 mv -f "$BIN_TMP" "$BIN_DEST"

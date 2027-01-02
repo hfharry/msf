@@ -1827,6 +1827,87 @@ func componentReleaseAssetNameForCore(release githubRelease, component, goos, go
 	return names[0]
 }
 
+func detectLinuxLibcFlavorFromRoot(root, goarch string) string {
+	var glibcLoaders []string
+	switch goarch {
+	case "amd64":
+		glibcLoaders = []string{
+			"lib64/ld-linux-x86-64.so.2",
+			"lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+			"usr/lib64/ld-linux-x86-64.so.2",
+		}
+	case "arm64":
+		glibcLoaders = []string{
+			"lib/ld-linux-aarch64.so.1",
+			"lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+			"usr/lib/ld-linux-aarch64.so.1",
+		}
+	}
+	for _, rel := range glibcLoaders {
+		if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
+			return "glibc"
+		}
+	}
+	return "musl"
+}
+
+func detectLinuxLibcFlavor(goarch string) string {
+	if runtime.GOOS != "linux" {
+		return "glibc"
+	}
+	return detectLinuxLibcFlavorFromRoot("/", goarch)
+}
+
+func singBoxLinuxAssetNamesForLibc(ver, goarch string, amd64v3 bool, libcFlavor string) []string {
+	preferMusl := strings.EqualFold(strings.TrimSpace(libcFlavor), "musl")
+	switch goarch {
+	case "arm64":
+		if preferMusl {
+			return []string{
+				"sing-box-" + ver + "-linux-arm64-musl.tar.gz",
+				"sing-box-" + ver + "-linux-arm64-purego.tar.gz",
+				"sing-box-" + ver + "-linux-arm64-glibc.tar.gz",
+			}
+		}
+		return []string{
+			"sing-box-" + ver + "-linux-arm64-purego.tar.gz",
+			"sing-box-" + ver + "-linux-arm64-glibc.tar.gz",
+			"sing-box-" + ver + "-linux-arm64-musl.tar.gz",
+		}
+	case "amd64":
+		if amd64v3 {
+			if preferMusl {
+				return []string{
+					"sing-box-" + ver + "-linux-amd64v3-musl.tar.gz",
+					"sing-box-" + ver + "-linux-amd64-musl.tar.gz",
+					"sing-box-" + ver + "-linux-amd64v3-purego.tar.gz",
+					"sing-box-" + ver + "-linux-amd64-purego.tar.gz",
+				}
+			}
+			return []string{
+				"sing-box-" + ver + "-linux-amd64v3-purego.tar.gz",
+				"sing-box-" + ver + "-linux-amd64-purego.tar.gz",
+				"sing-box-" + ver + "-linux-amd64v3-musl.tar.gz",
+				"sing-box-" + ver + "-linux-amd64-musl.tar.gz",
+			}
+		}
+		if preferMusl {
+			return []string{
+				"sing-box-" + ver + "-linux-amd64-musl.tar.gz",
+				"sing-box-" + ver + "-linux-amd64-purego.tar.gz",
+				"sing-box-" + ver + "-linux-amd64-glibc.tar.gz",
+			}
+		}
+		return []string{
+			"sing-box-" + ver + "-linux-amd64-purego.tar.gz",
+			"sing-box-" + ver + "-linux-amd64-glibc.tar.gz",
+			"sing-box-" + ver + "-linux-amd64-musl.tar.gz",
+		}
+	default:
+		return nil
+	}
+}
+
 func componentReleaseAssetNamesFor(release githubRelease, component, goos, goarch string, amd64v3 bool, fallbackURL string) []string {
 	component = normalizeComponent(component)
 	if component == "singbox" {
@@ -1837,28 +1918,7 @@ func componentReleaseAssetNamesFor(release githubRelease, component, goos, goarc
 		ver := strings.TrimPrefix(tag, "v")
 		switch goos {
 		case "linux":
-			switch goarch {
-			case "arm64":
-				return []string{
-					"sing-box-" + ver + "-linux-arm64-purego.tar.gz",
-					"sing-box-" + ver + "-linux-arm64-musl.tar.gz",
-					"sing-box-" + ver + "-linux-arm64-glibc.tar.gz",
-				}
-			case "amd64":
-				if amd64v3 {
-					return []string{
-						"sing-box-" + ver + "-linux-amd64v3-purego.tar.gz",
-						"sing-box-" + ver + "-linux-amd64-purego.tar.gz",
-						"sing-box-" + ver + "-linux-amd64v3-musl.tar.gz",
-						"sing-box-" + ver + "-linux-amd64-musl.tar.gz",
-					}
-				}
-				return []string{
-					"sing-box-" + ver + "-linux-amd64-purego.tar.gz",
-					"sing-box-" + ver + "-linux-amd64-musl.tar.gz",
-					"sing-box-" + ver + "-linux-amd64-glibc.tar.gz",
-				}
-			}
+			return singBoxLinuxAssetNamesForLibc(ver, goarch, amd64v3, detectLinuxLibcFlavor(goarch))
 		case "darwin":
 			switch goarch {
 			case "arm64":

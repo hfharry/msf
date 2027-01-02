@@ -215,6 +215,9 @@ func (a *App) installComponent(component string, emit func(DownloadEvent)) error
 	if err := validateUploadedLinuxBinary(candidate); err != nil {
 		return err
 	}
+	if err := verifyStagedCoreExecutable(context.Background(), component, candidate); err != nil {
+		return err
+	}
 	if err := copyFile(candidate, target, 0755); err != nil {
 		return err
 	}

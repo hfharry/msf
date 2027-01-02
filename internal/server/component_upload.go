@@ -162,6 +162,9 @@ func (a *App) installUploadedComponent(component, src, originalName string) erro
 	if err := validateUploadedLinuxBinary(candidate); err != nil {
 		return err
 	}
+	if err := verifyStagedCoreExecutable(context.Background(), component, candidate); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 		return err
 	}
@@ -231,6 +234,54 @@ func installZashboardArchive(src, uiDir string) error {
 	return nil
 }
 
+func checkELFInterpreterFromRoot(f *elf.File, root string) error {
+	for _, p := range f.Progs {
+		if p.Type != elf.PT_INTERP {
+			continue
+		}
+		raw, err := io.ReadAll(io.LimitReader(p.Open(), 4096))
+		if err != nil {
+			return fmt.Errorf("read ELF PT_INTERP header: %w", err)
+		}
+		interp := strings.TrimSpace(strings.TrimRight(string(raw), "\x00"))
+		if interp == "" {
+			continue
+		}
+		target := filepath.Join(root, strings.TrimPrefix(interp, "/"))
+		if _, err := os.Stat(target); err != nil {
+			return fmt.Errorf("binary requires dynamic ELF interpreter %q which is missing on this host (use a static or musl build)", interp)
+		}
+	}
+	return nil
+}
+
+func verifyStagedCoreExecutable(ctx context.Context, component, binaryPath string) error {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	var args []string
+	switch normalizeComponent(component) {
+	case "singbox":
+		args = []string{"version"}
+	case "mihomo":
+		args = []string{"-v"}
+	case "mosdns":
+		args = []string{"version"}
+	default:
+		return nil
+	}
+	_ = os.Chmod(binaryPath, 0o755)
+	out, err := combinedOutputWithTimeout(ctx, 5*time.Second, binaryPath, args...)
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("staged %s binary failed runtime version probe (%s): %s", component, strings.Join(args, " "), msg)
+	}
+	return nil
+}
+
 func validateUploadedLinuxBinary(path string) error {
 	switch runtime.GOOS {
 	case "linux":
@@ -248,6 +299,9 @@ func validateUploadedLinuxBinary(path string) error {
 			if f.Machine != elf.EM_AARCH64 {
 				return fmt.Errorf("uploaded binary architecture mismatch: got %s, want arm64", f.Machine.String())
 			}
+		}
+		if err := checkELFInterpreterFromRoot(f, "/"); err != nil {
+			return err
 		}
 		return nil
 	case "darwin":
