@@ -471,3 +471,160 @@ func toStringSliceAny(v any) []string {
 	}
 	return out
 }
+
+func TestSingBoxCompilerCatchallRejectAndClashModes(t *testing.T) {
+	a := newTestApp(t)
+	cfg := SetupConfig{
+		SelectedInterface: "eth0",
+		EnableIPv6:        true,
+		LinuxProxyMode:    "nft",
+		ProxyCore:         "singbox",
+		MosDNSEnabled:     true,
+	}
+	cfg.defaults()
+
+	// 1. MATCH,REJECT must emit a terminal reject action rule rather than falling back to DIRECT.
+	res, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{
+		SourceMihomoYAML: "rules:\n  - MATCH,REJECT\n",
+	})
+	if err != nil {
+		t.Fatalf("CompileMihomoToSingBox(MATCH,REJECT): %v", err)
+	}
+	route := toMap(res.Doc["route"])
+	rules, _ := route["rules"].([]any)
+	if len(rules) == 0 {
+		t.Fatal("expected non-empty route rules")
+	}
+	lastRule := toMap(rules[len(rules)-1])
+	if lastRule["action"] != "reject" {
+		t.Fatalf("expected terminal reject rule for MATCH,REJECT, got lastRule=%+v all=%+v", lastRule, rules)
+	}
+
+	// Verify clash_mode direct/global rules appear after hijack-dns/sniff/sniff-override-destination and before user/reject rules.
+	directIdx, globalIdx := -1, -1
+	for i, raw := range rules {
+		rm := toMap(raw)
+		if rm["clash_mode"] == "direct" && rm["outbound"] == "DIRECT" {
+			directIdx = i
+		}
+		if rm["clash_mode"] == "global" && rm["outbound"] == "GLOBAL" {
+			globalIdx = i
+		}
+	}
+	if directIdx < 0 || globalIdx < 0 || directIdx >= len(rules)-1 || globalIdx >= len(rules)-1 {
+		t.Fatalf("expected clash_mode direct/global rules before terminal reject, got directIdx=%d globalIdx=%d rules=%+v", directIdx, globalIdx, rules)
+	}
+
+	// Verify DNS direct mode rule exists before dns-fakeip rule.
+	dnsRules, _ := toMap(res.Doc["dns"])["rules"].([]any)
+	dnsDirectIdx, dnsFakeIdx := -1, -1
+	for i, raw := range dnsRules {
+		rm := toMap(raw)
+		if rm["clash_mode"] == "direct" && rm["server"] == "dns-mosdns-local" {
+			dnsDirectIdx = i
+		}
+		if rm["server"] == "dns-fakeip" {
+			dnsFakeIdx = i
+		}
+	}
+	if dnsDirectIdx < 0 || dnsFakeIdx < 0 || dnsDirectIdx > dnsFakeIdx {
+		t.Fatalf("expected dns direct mode rule before dns-fakeip, got dnsDirectIdx=%d dnsFakeIdx=%d rules=%+v", dnsDirectIdx, dnsFakeIdx, dnsRules)
+	}
+
+	// Verify synthesized GLOBAL selector outbound exists.
+	foundGlobal := false
+	for _, raw := range res.Doc["outbounds"].([]any) {
+		ob := toMap(raw)
+		if ob["tag"] == "GLOBAL" && ob["type"] == "selector" {
+			foundGlobal = true
+		}
+	}
+	if !foundGlobal {
+		t.Fatalf("expected synthesized GLOBAL selector outbound, got %+v", res.Doc["outbounds"])
+	}
+
+	// 2. MATCH,REJECT-DROP must emit terminal reject + method=drop.
+	dropRes, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{
+		SourceMihomoYAML: "rules:\n  - MATCH,REJECT-DROP\n",
+	})
+	if err != nil {
+		t.Fatalf("CompileMihomoToSingBox(MATCH,REJECT-DROP): %v", err)
+	}
+	dropRules, _ := toMap(dropRes.Doc["route"])["rules"].([]any)
+	dropLast := toMap(dropRules[len(dropRules)-1])
+	if dropLast["action"] != "reject" || dropLast["method"] != "drop" {
+		t.Fatalf("expected terminal reject+drop rule, got %+v", dropLast)
+	}
+}
+
+func TestSingBoxCompilerStrictEquivalenceRejectionsAndVerifiedCacheReuse(t *testing.T) {
+	a := newTestApp(t)
+	cfg := SetupConfig{
+		SelectedInterface: "eth0",
+		EnableIPv6:        true,
+		LinuxProxyMode:    "nft",
+		ProxyCore:         "singbox",
+		MosDNSEnabled:     true,
+	}
+	cfg.defaults()
+
+	// 1. Rule targeting unsupported SSR node must fail closed (never rewritten to DIRECT).
+	unsupportedYAML := "proxies:\n  - {name: legacy, type: ssr, server: example.org, port: 1234}\nrules:\n  - DOMAIN,example.org,legacy\n  - MATCH,REJECT\n"
+	if _, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{SourceMihomoYAML: unsupportedYAML}); err == nil {
+		t.Fatal("expected rule targeting skipped SSR node to be rejected in strict mode")
+	}
+	// Preview mode returns report with CanSwitch=false and BlockingErrors without error.
+	prev, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{SourceMihomoYAML: unsupportedYAML, AllowPreviewIncomplete: true})
+	if err != nil {
+		t.Fatalf("preview mode should not error: %v", err)
+	}
+	if prev.Report.CanSwitch || len(prev.Report.BlockingErrors) == 0 {
+		t.Fatalf("expected preview CanSwitch=false and BlockingErrors non-empty, got %+v", prev.Report)
+	}
+
+	// 2. Non-empty Mihomo group whose nodes were ALL skipped must fail closed.
+	emptiedGroupYAML := "proxies:\n  - {name: only-ssr, type: ssr, server: example.org, port: 1234}\nproxy-groups:\n  - {name: LegacyOnly, type: select, proxies: [only-ssr]}\nrules:\n  - MATCH,LegacyOnly\n"
+	if _, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{SourceMihomoYAML: emptiedGroupYAML}); err == nil {
+		t.Fatal("expected group emptied by skipped nodes to be rejected")
+	}
+
+	// 3. Group with REJECT member in proxies list must fail closed.
+	rejectGroupYAML := "proxy-groups:\n  - {name: AdBlock, type: select, proxies: [REJECT, DIRECT]}\nrules:\n  - DOMAIN,ads.example.org,AdBlock\n  - MATCH,DIRECT\n"
+	if _, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{SourceMihomoYAML: rejectGroupYAML}); err == nil {
+		t.Fatal("expected group containing REJECT action member to be rejected")
+	}
+
+	// 4. Referenced RULE-SET missing locally and uncached must fail closed and NEVER write placeholder JSON.
+	missingRSYAML := "rule-providers:\n  corp:\n    type: http\n    behavior: domain\n    path: ./absent.yaml\n    url: https://example.org/r.yaml\nrules:\n  - RULE-SET,corp,REJECT\n  - MATCH,DIRECT\n"
+	if _, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{SourceMihomoYAML: missingRSYAML, WriteFiles: true}); err == nil {
+		t.Fatal("expected missing required rule-set corp to fail closed")
+	}
+	if data, readErr := os.ReadFile(filepath.Join(a.DataDir, singboxRulesRelDir, "corp.json")); readErr == nil && strings.Contains(string(data), "__msf_empty_placeholder__") {
+		t.Fatalf("missing rule-set wrote forbidden placeholder JSON: %s", data)
+	}
+
+	// 5. Verified cached rule-set on disk should be reused cleanly when source file is absent offline.
+	if err := os.MkdirAll(filepath.Join(a.DataDir, singboxRulesRelDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cachedJSON := "{\n  \"version\": 3,\n  \"rules\": [\n    {\"domain_suffix\": [\"corp.example.org\"]}\n  ]\n}\n"
+	if err := os.WriteFile(filepath.Join(a.DataDir, singboxRulesRelDir, "corp.json"), []byte(cachedJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resCached, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{SourceMihomoYAML: missingRSYAML, WriteFiles: true})
+	if err != nil {
+		t.Fatalf("expected verified cached corp.json to be reused cleanly, got: %v", err)
+	}
+	if !resCached.Report.CanSwitch {
+		t.Fatalf("expected CanSwitch=true with verified cached rule-set, got %+v", resCached.Report)
+	}
+	foundCachedStat := false
+	for _, st := range resCached.Report.RuleSets {
+		if st.Tag == "corp" && st.Source == "verified_cache" && st.EffectiveCount > 0 {
+			foundCachedStat = true
+		}
+	}
+	if !foundCachedStat {
+		t.Fatalf("expected corp rule-set stat with source=verified_cache, got %+v", resCached.Report.RuleSets)
+	}
+}

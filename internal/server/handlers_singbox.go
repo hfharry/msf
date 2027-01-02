@@ -36,6 +36,7 @@ func (a *App) registerSingBoxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/singbox/user-configs", a.handleSingBoxUserConfigs)
 	mux.HandleFunc("POST /api/v1/singbox/user-configs", a.handleSingBoxUserConfigSave)
 	mux.HandleFunc("POST /api/v1/singbox/user-configs/apply", a.handleSingBoxUserConfigApply)
+	mux.HandleFunc("POST /api/v1/singbox/user-configs/save-and-apply", a.handleSingBoxUserConfigSaveAndApply)
 	mux.HandleFunc("DELETE /api/v1/singbox/user-configs/{name}", a.handleSingBoxUserConfigDelete)
 	mux.HandleFunc("PUT /api/v1/singbox/config/{path...}", a.handleSingBoxConfigPathSave)
 	mux.HandleFunc("POST /api/v1/singbox/config/{id}/rollback", a.handleSingBoxConfigRollback)
@@ -59,6 +60,7 @@ func (a *App) registerSingBoxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sing-box/user-configs", a.handleSingBoxUserConfigs)
 	mux.HandleFunc("POST /api/v1/sing-box/user-configs", a.handleSingBoxUserConfigSave)
 	mux.HandleFunc("POST /api/v1/sing-box/user-configs/apply", a.handleSingBoxUserConfigApply)
+	mux.HandleFunc("POST /api/v1/sing-box/user-configs/save-and-apply", a.handleSingBoxUserConfigSaveAndApply)
 	mux.HandleFunc("DELETE /api/v1/sing-box/user-configs/{name}", a.handleSingBoxUserConfigDelete)
 	mux.HandleFunc("PUT /api/v1/sing-box/config/{path...}", a.handleSingBoxConfigPathSave)
 	mux.HandleFunc("POST /api/v1/sing-box/config/{id}/rollback", a.handleSingBoxConfigRollback)
@@ -203,8 +205,9 @@ func (a *App) handleSingBoxCompilePreview(w http.ResponseWriter, r *http.Request
 	}
 	cfg.defaults()
 	res, err := a.CompileMihomoToSingBox(r.Context(), cfg, SingBoxCompileOptions{
-		WriteFiles:       false,
-		SourceMihomoYAML: req.SourceMihomoYAML,
+		WriteFiles:             false,
+		SourceMihomoYAML:       req.SourceMihomoYAML,
+		AllowPreviewIncomplete: true,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "compile_failed", err.Error())
@@ -220,7 +223,7 @@ func (a *App) handleSingBoxCompilePreview(w http.ResponseWriter, r *http.Request
 }
 
 func (a *App) handleSingBoxConfigs(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.DB.Query(`select id,file_path,changed_by,change_note,created_at from config_histories where file_path like 'configs/singbox/%' order by id desc limit 50`)
+	rows, err := a.DB.Query(`select id,file_path,coalesce(created_by,''),coalesce(comment,''),coalesce(created_at,'') from config_histories where file_path like 'configs/singbox/%' and deleted_at is null order by id desc limit 50`)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": []any{}})
 		return
@@ -231,7 +234,7 @@ func (a *App) handleSingBoxConfigs(w http.ResponseWriter, r *http.Request) {
 		var id int64
 		var fp, by, note, created string
 		if rows.Scan(&id, &fp, &by, &note, &created) == nil {
-			items = append(items, map[string]any{"id": id, "file_path": fp, "changed_by": by, "change_note": note, "created_at": created})
+			items = append(items, map[string]any{"id": id, "file_path": fp, "created_by": by, "changed_by": by, "change_note": note, "comment": note, "created_at": created})
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": items})
@@ -484,6 +487,107 @@ func (a *App) handleSingBoxUserConfigApply(w http.ResponseWriter, r *http.Reques
 	a.applySingBoxUserConfigAndRespond(w, r, target, req.Restart)
 }
 
+func (a *App) handleSingBoxUserConfigSaveAndApply(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	var req struct {
+		Name    string `json:"name"`
+		Content string `json:"content"`
+		Restart *bool  `json:"restart"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	name := filepath.Base(strings.TrimSpace(req.Name))
+	if name == "" || name == "." || name == ".." {
+		writeError(w, http.StatusBadRequest, "bad_request", "valid filename required")
+		return
+	}
+	if !strings.HasSuffix(strings.ToLower(name), ".json") {
+		name += ".json"
+	}
+	restart := req.Restart == nil || *req.Restart
+	rel := filepath.ToSlash(filepath.Join(singboxUserConfigsRelDir, name))
+
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
+
+	normalized, err := a.buildNormalizedCustomSingBoxJSON(req.Content)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if err := a.validateSingBoxConfigBytes(r.Context(), normalized); err != nil {
+		writeError(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+
+	full := filepath.Join(a.DataDir, rel)
+	prevFileBytes, prevFileErr := os.ReadFile(full)
+	prevRuntimeBytes, prevRuntimeErr := os.ReadFile(singboxRuntimeConfigPath(a.DataDir))
+	prevMode := a.singboxConfigMode()
+	prevApplied := a.setting(singboxAppliedUserConfigKey, "")
+
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, "mkdir_failed", err.Error())
+		return
+	}
+	if err := a.writeTextFileDirect(rel, req.Content); err != nil {
+		writeError(w, http.StatusInternalServerError, "write_failed", err.Error())
+		return
+	}
+	if err := a.writeTextFileDirect("configs/singbox/config.runtime.json", string(normalized)); err != nil {
+		if prevFileErr == nil {
+			_ = a.writeTextFileDirect(rel, string(prevFileBytes))
+		} else {
+			_ = os.Remove(full)
+		}
+		writeError(w, http.StatusInternalServerError, "write_failed", err.Error())
+		return
+	}
+	a.setSingBoxConfigMode("custom")
+	a.setSetting(singboxAppliedUserConfigKey, rel)
+
+	restarted := false
+	if restart && a.activeProxyCore() == "singbox" && a.Services.Status("singbox").Running {
+		if _, err := a.Services.Restart(r.Context(), "singbox"); err != nil {
+			if prevFileErr == nil {
+				_ = a.writeTextFileDirect(rel, string(prevFileBytes))
+			} else {
+				_ = os.Remove(full)
+			}
+			a.setSingBoxConfigMode(prevMode)
+			a.setSetting(singboxAppliedUserConfigKey, prevApplied)
+			if prevRuntimeErr == nil {
+				_ = a.writeTextFileDirect("configs/singbox/config.runtime.json", string(prevRuntimeBytes))
+			} else {
+				_ = a.prepareSingBoxRuntimeConfig()
+			}
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+			_, _ = a.Services.Restart(rbCtx, "singbox")
+			cancel()
+			writeError(w, http.StatusInternalServerError, "restart_failed", err.Error())
+			return
+		}
+		restarted = true
+	}
+
+	a.saveLastGoodSingBoxCustom(rel, req.Content)
+	a.recordConfigHistory(rel, req.Content, currentUsername(r), "sing-box user config save-and-apply")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"data": map[string]any{
+			"name":      name,
+			"path":      rel,
+			"mode":      a.singboxConfigModePayload(),
+			"restarted": restarted,
+		},
+	})
+}
+
 func (a *App) applySingBoxUserConfigAndRespond(w http.ResponseWriter, r *http.Request, rel string, restart bool) {
 	rel = filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
 	if !strings.HasPrefix(rel, singboxUserConfigsRelDir+"/") {
@@ -494,27 +598,66 @@ func (a *App) applySingBoxUserConfigAndRespond(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusNotFound, "not_found", "user config not found")
 		return
 	}
+
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
+
 	prevMode := a.singboxConfigMode()
 	prevApplied := a.setting(singboxAppliedUserConfigKey, "")
-	a.setSingBoxConfigMode("custom")
-	a.setSetting(singboxAppliedUserConfigKey, rel)
-	if err := a.prepareSingBoxRuntimeConfig(); err != nil {
-		a.setSingBoxConfigMode(prevMode)
-		a.setSetting(singboxAppliedUserConfigKey, prevApplied)
+	restoreSameNameOnFailure := func() {
+		if prevMode == "custom" && prevApplied == rel {
+			if lastGood, ok := a.loadLastGoodSingBoxCustom(rel); ok {
+				_ = a.writeTextFileDirect(rel, lastGood)
+			}
+		}
+	}
+
+	raw, err := a.readTextFile(rel)
+	if err != nil {
+		restoreSameNameOnFailure()
 		writeError(w, http.StatusBadRequest, "apply_failed", err.Error())
 		return
 	}
+	normalized, err := a.buildNormalizedCustomSingBoxJSON(raw)
+	if err != nil {
+		restoreSameNameOnFailure()
+		writeError(w, http.StatusBadRequest, "apply_failed", err.Error())
+		return
+	}
+	if err := a.validateSingBoxConfigBytes(r.Context(), normalized); err != nil {
+		restoreSameNameOnFailure()
+		writeError(w, http.StatusBadRequest, "apply_failed", err.Error())
+		return
+	}
+
+	prevRuntimeBytes, prevRuntimeErr := os.ReadFile(singboxRuntimeConfigPath(a.DataDir))
+	if err := a.writeTextFileDirect("configs/singbox/config.runtime.json", string(normalized)); err != nil {
+		writeError(w, http.StatusInternalServerError, "apply_failed", err.Error())
+		return
+	}
+	a.setSingBoxConfigMode("custom")
+	a.setSetting(singboxAppliedUserConfigKey, rel)
+
 	restarted := false
 	if restart && a.activeProxyCore() == "singbox" && a.Services.Status("singbox").Running {
 		if _, err := a.Services.Restart(r.Context(), "singbox"); err != nil {
+			restoreSameNameOnFailure()
 			a.setSingBoxConfigMode(prevMode)
 			a.setSetting(singboxAppliedUserConfigKey, prevApplied)
-			_ = a.prepareSingBoxRuntimeConfig()
+			if prevRuntimeErr == nil {
+				_ = a.writeTextFileDirect("configs/singbox/config.runtime.json", string(prevRuntimeBytes))
+			} else {
+				_ = a.prepareSingBoxRuntimeConfig()
+			}
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+			_, _ = a.Services.Restart(rbCtx, "singbox")
+			cancel()
 			writeError(w, http.StatusInternalServerError, "restart_failed", err.Error())
 			return
 		}
 		restarted = true
 	}
+	a.saveLastGoodSingBoxCustom(rel, raw)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data": map[string]any{
@@ -557,11 +700,56 @@ func (a *App) handleSingBoxConfigRollback(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, "not_found", "history entry not found")
 		return
 	}
+
+	a.configApplyMu.Lock()
+	defer a.configApplyMu.Unlock()
+
+	normalized, err := a.buildNormalizedCustomSingBoxJSON(content)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "rollback_validation_failed", err.Error())
+		return
+	}
+	if err := a.validateSingBoxConfigBytes(r.Context(), normalized); err != nil {
+		writeError(w, http.StatusBadRequest, "rollback_validation_failed", err.Error())
+		return
+	}
+
+	full := filepath.Join(a.DataDir, fp)
+	prevFileBytes, prevFileErr := os.ReadFile(full)
+	prevRuntimeBytes, prevRuntimeErr := os.ReadFile(singboxRuntimeConfigPath(a.DataDir))
+
 	if err := a.writeTextFileDirect(fp, content); err != nil {
 		writeError(w, http.StatusInternalServerError, "write_failed", err.Error())
 		return
 	}
-	_ = a.prepareSingBoxRuntimeConfig()
+	if err := a.prepareSingBoxRuntimeConfig(); err != nil {
+		if prevFileErr == nil {
+			_ = a.writeTextFileDirect(fp, string(prevFileBytes))
+		}
+		if prevRuntimeErr == nil {
+			_ = a.writeTextFileDirect("configs/singbox/config.runtime.json", string(prevRuntimeBytes))
+		}
+		writeError(w, http.StatusBadRequest, "rollback_apply_failed", err.Error())
+		return
+	}
+	if a.activeProxyCore() == "singbox" && a.Services.Status("singbox").Running {
+		if _, err := a.Services.Restart(r.Context(), "singbox"); err != nil {
+			if prevFileErr == nil {
+				_ = a.writeTextFileDirect(fp, string(prevFileBytes))
+			}
+			if prevRuntimeErr == nil {
+				_ = a.writeTextFileDirect("configs/singbox/config.runtime.json", string(prevRuntimeBytes))
+			}
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+			_, _ = a.Services.Restart(rbCtx, "singbox")
+			cancel()
+			writeError(w, http.StatusInternalServerError, "rollback_restart_failed", err.Error())
+			return
+		}
+	}
+	if a.singboxConfigMode() == "custom" && a.setting(singboxAppliedUserConfigKey, "") == fp {
+		a.saveLastGoodSingBoxCustom(fp, content)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"id": id, "file_path": fp}})
 }
 
@@ -651,5 +839,6 @@ func (a *App) recordConfigHistory(rel, content, changedBy, note string) {
 	if a == nil || a.DB == nil {
 		return
 	}
-	_, _ = a.DB.Exec(`insert into config_histories(file_path,content,changed_by,change_note,created_at) values(?,?,?,?,?)`, rel, content, changedBy, note, nowString())
+	now := nowString()
+	_, _ = a.DB.Exec(`insert into config_histories(service,file_path,content,comment,created_by,created_at,updated_at) values(?,?,?,?,?,?,?)`, "singbox", rel, content, note, changedBy, now, now)
 }

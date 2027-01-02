@@ -5,21 +5,21 @@
 <h1 align="center">MSF</h1>
 
 <p align="center">
-  <strong>A self-hosted, auditable management platform for MosDNS + Mihomo</strong><br>
-  Manage DNS policy, traffic forwarding, rules, components, and runtime state for lawful, authorized networks.
+  <strong>A self-hosted, auditable MosDNS + Mihomo / Sing-Box dual-core management platform (Linux tarball / systemd hardened fork)</strong><br>
+  Hardened from <a href="https://github.com/scoltzero/msf">scoltzero/msf</a> for lawful, authorized networks to unify DNS policy, zero-leak dual-core switching, traffic forwarding, rules, and runtime operations.
 </p>
 
 <p align="center">
-  <a href="https://github.com/scoltzero/msf/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/msf?style=flat-square&logo=github&label=Stars" alt="GitHub Stars"></a>
-  <a href="https://github.com/scoltzero/msf/forks"><img src="https://img.shields.io/github/forks/scoltzero/msf?style=flat-square&logo=github&label=Forks" alt="GitHub Forks"></a>
-  <a href="https://github.com/scoltzero/msf/releases"><img src="https://img.shields.io/github/downloads/scoltzero/msf/total?style=flat-square&label=Downloads" alt="GitHub Downloads"></a>
-  <a href="https://github.com/scoltzero/msf/releases/latest"><img src="https://img.shields.io/github/v/release/scoltzero/msf?style=flat-square&label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/hfharry/msf/stargazers"><img src="https://img.shields.io/github/stars/hfharry/msf?style=flat-square&logo=github&label=Stars" alt="GitHub Stars"></a>
+  <a href="https://github.com/hfharry/msf/forks"><img src="https://img.shields.io/github/forks/hfharry/msf?style=flat-square&logo=github&label=Forks" alt="GitHub Forks"></a>
+  <a href="https://github.com/hfharry/msf/releases"><img src="https://img.shields.io/github/downloads/hfharry/msf/total?style=flat-square&label=Downloads" alt="GitHub Downloads"></a>
+  <a href="https://github.com/hfharry/msf/releases/latest"><img src="https://img.shields.io/github/v/release/hfharry/msf?style=flat-square&label=Release" alt="Latest Release"></a>
   <a href="https://discord.gg/Fu3SBgWwRp"><img src="https://dcbadge.limes.pink/api/server/https://discord.gg/Fu3SBgWwRp?style=flat" alt="MSF Discord"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/scoltzero/msf?style=flat-square&label=License" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/hfharry/msf?style=flat-square&label=License" alt="License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/scoltzero/msf/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20Release-0969DA?style=for-the-badge&logo=github&logoColor=white" alt="Download latest release"></a>
+  <a href="https://github.com/hfharry/msf/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20Release-0969DA?style=for-the-badge&logo=github&logoColor=white" alt="Download latest release"></a>
   <a href="docs/install/linux.md"><img src="https://img.shields.io/badge/Documentation-Install%20Guide-334155?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Installation documentation"></a>
   <a href="https://discord.gg/Fu3SBgWwRp"><img src="https://img.shields.io/badge/Community-Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join Discord"></a>
   <a href="#support-msf"><img src="https://img.shields.io/badge/Sponsor-Alipay-1677FF?style=for-the-badge&logo=alipay&logoColor=white" alt="Support MSF through Alipay"></a>
@@ -34,6 +34,18 @@
 
 > [!IMPORTANT]
 > MSF does not provide proxy nodes, subscriptions, accounts, access credentials, network lines, or managed proxy services. It does not provide instructions intended to evade network regulation, content filtering, or access controls. Use it only on networks that you own or are fully authorized to administer, and read the [Disclaimer](DISCLAIMER.md) before deployment.
+
+## Key Differences from Upstream (scoltzero/msf)
+
+This repository (`hfharry/msf`) is a **Linux-focused hardened fork** of [`scoltzero/msf`](https://github.com/scoltzero/msf), preserving full licensing and provenance notices. Key functional differences:
+
+| Area | Enhancements in `hfharry/msf` vs. Upstream [`scoltzero/msf`](https://github.com/scoltzero/msf) |
+|---|---|
+| **Platform Focus** | Targets **Linux (`tarball / systemd`, `amd64` / `arm64`, with native `glibc` and Alpine `musl` support)** as the primary production gateway target. Upstream cross-platform code remains intact, while CI, real-kernel testing, and release assets focus on Linux. |
+| **`Mihomo` ↔ `Sing-Box (reF1nd)` Dual-Core & Hot-Switch** | Includes a strict-equivalence Mihomo → Sing-Box (`reF1nd v1.14+`) compiler (11 proxy protocols, PCRE lookaround filters, native `loadbalance`/`fallback`, `.mrs → .srs` and verified local rule-set cache, explicit terminal `MATCH,REJECT` rules, `clash_mode` `direct`/`global` parity, and split-half FakeIP allocation; incomplete compiles fail closed by default), 4-stage zero-leak atomic hot-switching, transactional DB commit with automatic rollback, staged Custom JSON preflight/rollback, unified Web Proxy workspace, and UDS daemon-delegated `msf switch-core`. |
+| **Linux Data-Plane & Networking** | Separates outbound `routing-mark: 255` (`0xff`) from TProxy `fwmark 1` to prevent loops; fixes `table inet` `tproxy ip`/`tproxy ip6` families, IPv4-only entry guards, `mangle-forward` TCP MSS clamping, and chunked multi-batch commits for 7,500+ CN CIDRs (avoiding `nftables` `EMSGSIZE`); snapshots and restores `/etc/resolv.conf` (including symlinks) and kernel `sysctl`, and strips only exact MSF `pref` rules in `ExecStopPost` / `msf network-cleanup` while preserving third-party rules. |
+| **`systemd` Lifecycle, Supply Chain & Atomic Backup/Restore** | Enforces direct GitHub Release API `assets[].digest` verification for component downloads and `msf update`; `install.sh` performs pre-stop snapshot `--dry-run`, verifies `systemctl stop` (`MainPID == 0` and inactive) before live DB migration (refusing `--no-start` while active), and auto-rolls back on `2s` startup readiness failures; adds per-service locks, process-group cleanup, graceful `SIGTERM` shutdown, `0600` self-verifying `VACUUM INTO` full backups (excluding ephemeral caches with round-trip `PRAGMA quick_check`), clean-slate `format_version: 2` restore, and `restore-journal.json` startup crash recovery. |
+| **Security & Operations** | Tightens `operator`/`viewer` RBAC, pins JWT `HS256` with persisted login lockout, and binds MosDNS API to `127.0.0.1:9099` by default; adds mode- and dual-core-aware `msf doctor --json` (ports, `/dev/net/tun`, `nftables`/`table 100`, active/standby cores), lazy-loaded frontend charts (removing `echarts` from the initial bundle), and SSE/WS exponential backoff. |
 
 > [!TIP]
 > 🆕 **New project: [ProZip](https://github.com/scoltzero/prozip)**: a native, open-source archive manager for macOS by the same author (Swift / SwiftUI). Supports ZIP, 7Z, RAR, DMG and more, with a Finder context-menu extension and Quick Look previews. Give it a try and a Star ⭐️
@@ -61,7 +73,7 @@
 
 ## Quick Start
 
-1. Download the package for your platform from [Latest Release](https://github.com/scoltzero/msf/releases/latest).
+1. Download the package for your platform from [Latest Release](https://github.com/hfharry/msf/releases/latest).
 2. Follow the matching [platform install guide](#platform-support).
 3. Open `http://<server-ip>:7777` and complete the six-step setup flow.
 4. Configure DHCP DNS and the Fake-IP static route only on a router you own or are authorized to manage.

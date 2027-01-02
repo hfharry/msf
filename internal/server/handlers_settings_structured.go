@@ -136,7 +136,7 @@ func (a *App) handleSettingsStructuredPut(w http.ResponseWriter, r *http.Request
 				_ = a.applyNFTProxyPolicySwitches(previous)
 				_ = setupApplyProxyNetworkState(a, rbCtx, previous)
 				if restartRequired || regenerateRequired {
-					for _, name := range managedServiceNames() {
+					for _, name := range allManagedServiceNames() {
 						if a.Services.Status(name).Running {
 							_, _ = a.Services.Restart(rbCtx, name)
 						}
@@ -158,7 +158,7 @@ func (a *App) handleSettingsStructuredPut(w http.ResponseWriter, r *http.Request
 				return
 			}
 			if restartRequired || regenerateRequired {
-				for _, name := range managedServiceNames() {
+				for _, name := range allManagedServiceNames() {
 					if a.Services.Status(name).Running {
 						if _, err := a.Services.Restart(r.Context(), name); err != nil {
 							rollbackSetup()

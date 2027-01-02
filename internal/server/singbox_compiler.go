@@ -21,9 +21,10 @@ const (
 
 // SingBoxCompileOptions controls Mihomo-to-Sing-Box compilation.
 type SingBoxCompileOptions struct {
-	WriteFiles           bool
-	SourceMihomoYAML     string
-	FetchMissingRuleSets bool
+	WriteFiles             bool
+	SourceMihomoYAML       string
+	FetchMissingRuleSets   bool
+	AllowPreviewIncomplete bool
 }
 
 // SkippedNodeWarning records an incompatible node skipped during compilation.
@@ -33,17 +34,30 @@ type SkippedNodeWarning struct {
 	Reason string `json:"reason"`
 }
 
+// RuleSetCompileStat records source, rule counts, and last verified timestamp for a rule-set.
+type RuleSetCompileStat struct {
+	Tag             string `json:"tag"`
+	Source          string `json:"source"`
+	RawCount        int    `json:"raw_count"`
+	EffectiveCount  int    `json:"effective_count"`
+	LastSucceededAt string `json:"last_succeeded_at,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
 // SingBoxCompileReport summarizes compilation fidelity and degradations.
 type SingBoxCompileReport struct {
 	GeneratedAt       string               `json:"generated_at"`
 	SourceMode        string               `json:"source_mode"`
 	SourcePath        string               `json:"source_path"`
+	CanSwitch         bool                 `json:"can_switch"`
 	CompiledOutbounds int                  `json:"compiled_outbounds"`
 	CompiledEndpoints int                  `json:"compiled_endpoints"`
 	CompiledGroups    int                  `json:"compiled_groups"`
 	CompiledRuleSets  int                  `json:"compiled_rule_sets"`
 	SkippedNodes      []SkippedNodeWarning `json:"skipped_nodes,omitempty"`
 	DegradedGroups    []string             `json:"degraded_groups,omitempty"`
+	BlockingErrors    []string             `json:"blocking_errors,omitempty"`
+	RuleSets          []RuleSetCompileStat `json:"rule_sets,omitempty"`
 	Warnings          []string             `json:"warnings,omitempty"`
 }
 
@@ -153,6 +167,45 @@ func (a *App) CompileMihomoToSingBox(ctx context.Context, cfg SetupConfig, opts 
 		validTargets[k] = true
 	}
 
+	// Synthesize Clash-compatible GLOBAL selector outbound if not already defined
+	// so `clash_mode: global` routes through a selectable GLOBAL group.
+	if !validGroupTags["GLOBAL"] && !validNodeTags["GLOBAL"] {
+		globalMembers := make([]string, 0, len(compiledGroups)+len(compiledNodes)+len(compiledEndpoints)+1)
+		globalSeen := map[string]bool{}
+		addGlobal := func(tag string) {
+			if tag == "" || globalSeen[tag] {
+				return
+			}
+			globalSeen[tag] = true
+			globalMembers = append(globalMembers, tag)
+		}
+		for _, g := range compiledGroups {
+			if tag, ok := g["tag"].(string); ok {
+				addGlobal(tag)
+			}
+		}
+		for _, ob := range compiledNodes {
+			if tag, ok := ob["tag"].(string); ok {
+				addGlobal(tag)
+			}
+		}
+		for _, ep := range compiledEndpoints {
+			if tag, ok := ep["tag"].(string); ok {
+				addGlobal(tag)
+			}
+		}
+		addGlobal("DIRECT")
+		globalEntry := map[string]any{
+			"type":                        "selector",
+			"tag":                         "GLOBAL",
+			"outbounds":                   globalMembers,
+			"default":                     globalMembers[0],
+			"interrupt_exist_connections": false,
+		}
+		outbounds = append(outbounds, globalEntry)
+		validTargets["GLOBAL"] = true
+	}
+
 	// Build DNS section using Sing-Box v1.12+/v1.14 typed servers.
 	fakeV4 := fakeIPv4RouteCIDR(cfg.FakeIPRangeV4)
 	fakeV6 := fakeIPv6RouteCIDR(cfg.FakeIPRangeV6)
@@ -196,6 +249,10 @@ func (a *App) CompileMihomoToSingBox(ctx context.Context, cfg SetupConfig, opts 
 			"server":        "dns-mosdns-local",
 		},
 		map[string]any{
+			"clash_mode": "direct",
+			"server":     "dns-mosdns-local",
+		},
+		map[string]any{
 			"inbound":     []string{"dns-in"},
 			"query_type":  fakeIPQueryTypes,
 			"server":      "dns-fakeip",
@@ -224,13 +281,25 @@ func (a *App) CompileMihomoToSingBox(ctx context.Context, cfg SetupConfig, opts 
 		map[string]any{"inbound": []string{"dns-in"}, "action": "hijack-dns"},
 		map[string]any{"action": "sniff", "sniffer": []string{"http", "tls", "quic"}, "timeout": "300ms"},
 		map[string]any{"ip_cidr": fakeIPCIDRs, "action": "sniff-override-destination"},
+		map[string]any{"clash_mode": "direct", "outbound": "DIRECT"},
+		map[string]any{"clash_mode": "global", "outbound": "GLOBAL"},
 	}
 	compiledRules, finalTag, autoRuleSets := a.compileSingBoxRouteRules(mihomo, validTargets, ruleSets, &report)
 	routeRules = append(routeRules, compiledRules...)
 	ruleSets = append(ruleSets, autoRuleSets...)
 	report.CompiledRuleSets = len(ruleSets)
 
-	if finalTag == "" || !validTargets[finalTag] {
+	upperFinal := strings.ToUpper(strings.TrimSpace(finalTag))
+	switch upperFinal {
+	case "REJECT":
+		// Sing-Box route.final only accepts an outbound tag; express terminal
+		// MATCH,REJECT explicitly as a final catch-all reject action rule.
+		routeRules = append(routeRules, map[string]any{"action": "reject"})
+		finalTag = "DIRECT"
+	case "REJECT-DROP":
+		routeRules = append(routeRules, map[string]any{"action": "reject", "method": "drop"})
+		finalTag = "DIRECT"
+	case "":
 		if len(compiledGroups) > 0 {
 			if tag, ok := compiledGroups[0]["tag"].(string); ok && tag != "" {
 				finalTag = tag
@@ -239,6 +308,16 @@ func (a *App) CompileMihomoToSingBox(ctx context.Context, cfg SetupConfig, opts 
 		if finalTag == "" || !validTargets[finalTag] {
 			finalTag = "DIRECT"
 		}
+	default:
+		if !validTargets[finalTag] {
+			report.BlockingErrors = append(report.BlockingErrors, fmt.Sprintf("MATCH rule targets unavailable or unsupported outbound %q", finalTag))
+			finalTag = "DIRECT"
+		}
+	}
+
+	report.CanSwitch = len(report.BlockingErrors) == 0
+	if !opts.AllowPreviewIncomplete && len(report.BlockingErrors) > 0 {
+		return nil, fmt.Errorf("sing-box compile preflight check failed: %s", strings.Join(report.BlockingErrors, "; "))
 	}
 
 	routeDoc := map[string]any{

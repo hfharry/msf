@@ -22,6 +22,7 @@ type SwitchProxyCoreRequest struct {
 	Target      string `json:"target"`
 	AutoInstall *bool  `json:"auto_install,omitempty"`
 	DryRun      bool   `json:"dry_run,omitempty"`
+	OfflineOnly bool   `json:"offline_only,omitempty"`
 }
 
 // SwitchProxyCoreResult describes the outcome of a dual-core hot-switch.
@@ -121,16 +122,27 @@ func (a *App) SwitchProxyCore(ctx context.Context, req SwitchProxyCoreRequest) (
 	// Stage 2: Snapshot current runtime mode & Selector group selections.
 	snapMode, snapGroups := a.captureProxySelectionSnapshot(previous)
 
-	// Respect stopped-runtime invariant: never start processes or touch nftables
-	// if desired state is stopped and no proxy core is currently running or starting.
+	// Respect stopped-runtime invariant and offline-only CLI mode: never start
+	// processes or touch nftables if desired state is stopped (and no core is
+	// running) or if the caller explicitly requested OfflineOnly.
 	oldStatus := a.Services.Status(previous)
 	oldRunning := oldStatus.Running || oldStatus.Status == "starting" || oldStatus.PID > 0
-	if desired == runtimeStateStopped && !oldRunning {
-		if err := a.updateLatestSetupProxyCore(target); err != nil {
+	if req.OfflineOnly {
+		if oldRunning {
+			return nil, fmt.Errorf("offline switch-core refused: %s is running (pid=%d); delegate via control socket or stop services first", previous, oldStatus.PID)
+		}
+		if err := a.commitProxyCoreSwitchState(previous, target, false); err != nil {
 			return nil, err
 		}
-		a.Services.setDesired(previous, false)
-		a.Services.setDesired(target, false)
+		res.ActiveCore = target
+		res.Switched = previous != target
+		res.DurationMs = time.Since(started).Milliseconds()
+		return res, nil
+	}
+	if desired == runtimeStateStopped && !oldRunning {
+		if err := a.commitProxyCoreSwitchState(previous, target, false); err != nil {
+			return nil, err
+		}
 		res.ActiveCore = target
 		res.Switched = previous != target
 		res.DurationMs = time.Since(started).Milliseconds()
@@ -198,13 +210,30 @@ func (a *App) SwitchProxyCore(ctx context.Context, req SwitchProxyCoreRequest) (
 		res.FlushedMosDNS = true
 	}
 
-	if err := a.updateLatestSetupProxyCore(target); err != nil {
-		return nil, err
+	if err := a.commitProxyCoreSwitchState(previous, target, true); err != nil {
+		if previous != target {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			_, _ = a.Services.Stop(rbCtx, target)
+			a.Services.setDesired(target, false)
+			var rbErr error
+			if oldRunning {
+				_, rbErr = a.Services.Start(rbCtx, previous)
+				if rbErr == nil {
+					a.Services.setDesired(previous, true)
+					_ = a.probeMihomoConfigController(rbCtx)
+					_, _ = a.replayProxySelectionSnapshot(snapMode, snapGroups)
+					_ = a.flushMosDNSFakeIPCaches()
+					a.resetProxyTrafficTelemetryBaseline()
+				}
+			}
+			if rbErr != nil {
+				return nil, fmt.Errorf("persist proxy_core=%s failed (%v); rollback to %s failed (recovery needed): %w", target, err, previous, rbErr)
+			}
+			return nil, fmt.Errorf("persist proxy_core=%s failed (%v); automatically rolled back to %s", target, err, previous)
+		}
+		return nil, fmt.Errorf("persist proxy_core=%s failed: %w", target, err)
 	}
-	if previous != target {
-		a.Services.setDesired(previous, false)
-	}
-	a.Services.setDesired(target, true)
 	a.resetProxyTrafficTelemetryBaseline()
 
 	res.ActiveCore = target
@@ -230,6 +259,13 @@ func (a *App) validateSingBoxRuntimeConfig(ctx context.Context) error {
 		}
 		return fmt.Errorf("%s", msg)
 	}
+	if a.singboxConfigMode() == "custom" {
+		if rel := strings.TrimSpace(a.setting(singboxAppliedUserConfigKey, "")); rel != "" {
+			if raw, readErr := a.readTextFile(rel); readErr == nil && strings.TrimSpace(raw) != "" {
+				a.saveLastGoodSingBoxCustom(rel, raw)
+			}
+		}
+	}
 	return nil
 }
 
@@ -253,13 +289,72 @@ func (a *App) validateMihomoRuntimeBinary(ctx context.Context) error {
 	return nil
 }
 
+func (a *App) commitProxyCoreSwitchState(previous, target string, targetDesired bool) error {
+	target = normalizeProxyCore(target)
+	if target != "mihomo" && target != "singbox" {
+		return fmt.Errorf("invalid proxy core %q", target)
+	}
+	previous = normalizeProxyCore(previous)
+
+	a.settingsWriteMu.Lock()
+	defer a.settingsWriteMu.Unlock()
+
+	tx, err := a.DB.Begin()
+	if err != nil {
+		return fmt.Errorf("begin proxy core commit transaction: %w", err)
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	res, err := tx.Exec(`update system_setups set proxy_core=?,updated_at=? where id=(select id from system_setups order by id desc limit 1)`, target, nowString())
+	if err != nil {
+		return err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("verify proxy_core update rows: %w", err)
+	}
+	if rows != 1 {
+		return fmt.Errorf("persist proxy_core=%s updated %d system_setups rows (expected 1); setup record missing", target, rows)
+	}
+
+	nowTS := time.Now()
+	if previous != "" && previous != target {
+		if _, err := tx.Exec(`insert or replace into settings(key,value,updated_at) values(?,?,?)`, serviceDesiredKey(previous), "false", nowTS); err != nil {
+			return fmt.Errorf("clear previous desired flag: %w", err)
+		}
+	}
+	desiredVal := "false"
+	if targetDesired {
+		desiredVal = "true"
+	}
+	if _, err := tx.Exec(`insert or replace into settings(key,value,updated_at) values(?,?,?)`, serviceDesiredKey(target), desiredVal, nowTS); err != nil {
+		return fmt.Errorf("update target desired flag: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit proxy core state: %w", err)
+	}
+	tx = nil
+	return nil
+}
+
 func (a *App) updateLatestSetupProxyCore(core string) error {
 	core = normalizeProxyCore(core)
 	if core != "mihomo" && core != "singbox" {
 		return fmt.Errorf("invalid proxy core %q", core)
 	}
-	_, err := a.DB.Exec(`update system_setups set proxy_core=?,updated_at=? where id=(select id from system_setups order by id desc limit 1)`, core, nowString())
-	return err
+	res, err := a.DB.Exec(`update system_setups set proxy_core=?,updated_at=? where id=(select id from system_setups order by id desc limit 1)`, core, nowString())
+	if err != nil {
+		return err
+	}
+	if rows, rErr := res.RowsAffected(); rErr == nil && rows != 1 {
+		return fmt.Errorf("update proxy_core=%s affected %d rows (expected 1)", core, rows)
+	}
+	return nil
 }
 
 func (a *App) loadPersistedProxySelections() map[string]string {

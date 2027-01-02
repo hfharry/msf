@@ -7,12 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
-	singboxConfigModeKey        = "singbox.config_mode"
-	singboxAppliedUserConfigKey = "singbox.applied_user_config"
-	singboxUserConfigsRelDir    = "configs/singbox/user_configs"
+	singboxConfigModeKey          = "singbox.config_mode"
+	singboxAppliedUserConfigKey   = "singbox.applied_user_config"
+	singboxUserConfigsRelDir      = "configs/singbox/user_configs"
+	singboxLastGoodCustomRelPath  = "configs/singbox/.last_good_custom.json"
+	singboxLastGoodCustomMetaPath = "configs/singbox/.last_good_custom.path"
 )
 
 func (a *App) singboxConfigMode() string {
@@ -68,12 +71,7 @@ func (a *App) singboxCustomExtraBypassMark() int {
 	return 0
 }
 
-// prepareSingBoxRuntimeConfig guarantees configs/singbox/config.runtime.json
-// satisfies MSF's gateway contract. In generated mode it compiles from the
-// effective Mihomo YAML. In custom mode it preserves the user's raw JSON file
-// untouched and normalizes required ports, default_mark, and Clash API secret
-// only inside config.runtime.json.
-func (a *App) prepareSingBoxRuntimeConfig() error {
+func (a *App) effectiveSingBoxSetupConfig() SetupConfig {
 	cfg, ok := a.latestSetupConfig()
 	if !ok {
 		cfg = SetupConfig{
@@ -90,9 +88,105 @@ func (a *App) prepareSingBoxRuntimeConfig() error {
 		}
 	}
 	cfg.defaults()
+	return cfg
+}
+
+func (a *App) buildNormalizedCustomSingBoxJSON(raw string) ([]byte, error) {
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return nil, fmt.Errorf("parse custom sing-box config: %w", err)
+	}
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	cfg := a.effectiveSingBoxSetupConfig()
+	if a.mihomoControllerSecret() == "" && a.DB != nil {
+		a.ensureMihomoControllerSecret()
+	}
+	normalizeCustomSingBoxRuntimeDoc(doc, cfg, a.mihomoControllerSecret())
+	normalized, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal sing-box runtime config: %w", err)
+	}
+	return append(normalized, '\n'), nil
+}
+
+// validateSingBoxConfigBytes validates normalized JSON in a staged temp file
+// inside configs/singbox/ via `sing-box check` without touching config.runtime.json.
+func (a *App) validateSingBoxConfigBytes(ctx context.Context, normalized []byte) error {
+	spec, err := a.Services.spec("singbox")
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(spec.Binary); err != nil {
+		return nil
+	}
+	dir := filepath.Dir(singboxRuntimeConfigPath(a.DataDir))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".staged-*.json")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(normalized); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	out, err := combinedOutputWithTimeout(ctx, 10*time.Second, spec.Binary, "check", "-D", spec.Dir, "-c", tmpPath)
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("sing-box check failed: %s", msg)
+	}
+	return nil
+}
+
+func (a *App) saveLastGoodSingBoxCustom(rel, raw string) {
+	rel = filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+	if rel == "" || strings.TrimSpace(raw) == "" {
+		return
+	}
+	_ = a.writeTextFileDirect(singboxLastGoodCustomRelPath, raw)
+	_ = a.writeTextFileDirect(singboxLastGoodCustomMetaPath, rel+"\n")
+}
+
+func (a *App) loadLastGoodSingBoxCustom(rel string) (string, bool) {
+	rel = filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+	if meta, err := a.readTextFile(singboxLastGoodCustomMetaPath); err == nil && strings.TrimSpace(meta) == rel {
+		if raw, err := a.readTextFile(singboxLastGoodCustomRelPath); err == nil && strings.TrimSpace(raw) != "" {
+			return raw, true
+		}
+	}
+	if rt, err := os.ReadFile(singboxRuntimeConfigPath(a.DataDir)); err == nil && len(rt) > 0 {
+		var parsed map[string]any
+		if json.Unmarshal(rt, &parsed) == nil && len(parsed) > 0 {
+			return string(rt), true
+		}
+	}
+	return "", false
+}
+
+// prepareSingBoxRuntimeConfig guarantees configs/singbox/config.runtime.json
+// satisfies MSF's gateway contract. In generated mode it compiles from the
+// effective Mihomo YAML. In custom mode it preserves the user's raw JSON file
+// untouched and normalizes required ports, default_mark, and Clash API secret
+// only inside config.runtime.json.
+func (a *App) prepareSingBoxRuntimeConfig() error {
+	cfg := a.effectiveSingBoxSetupConfig()
 
 	if a.singboxConfigMode() != "custom" {
-		_, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{WriteFiles: true})
+		_, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{
+			WriteFiles:           true,
+			FetchMissingRuleSets: true,
+		})
 		return err
 	}
 
@@ -104,23 +198,10 @@ func (a *App) prepareSingBoxRuntimeConfig() error {
 	if err != nil {
 		return fmt.Errorf("read custom sing-box config %s: %w", userRel, err)
 	}
-	var doc map[string]any
-	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		return fmt.Errorf("parse custom sing-box config %s: %w", userRel, err)
-	}
-	if doc == nil {
-		doc = map[string]any{}
-	}
-	if a.mihomoControllerSecret() == "" && a.DB != nil {
-		a.ensureMihomoControllerSecret()
-	}
-	normalizeCustomSingBoxRuntimeDoc(doc, cfg, a.mihomoControllerSecret())
-
-	normalized, err := json.MarshalIndent(doc, "", "  ")
+	normalized, err := a.buildNormalizedCustomSingBoxJSON(raw)
 	if err != nil {
-		return fmt.Errorf("marshal sing-box runtime config: %w", err)
+		return fmt.Errorf("%s: %w", userRel, err)
 	}
-	normalized = append(normalized, '\n')
 	if err := os.MkdirAll(filepath.Dir(singboxRuntimeConfigPath(a.DataDir)), 0o755); err != nil {
 		return err
 	}

@@ -78,16 +78,12 @@ export function SingBoxConfigPanel() {
     setBusy(true);
     setMessage("");
     try {
-      const saveRes = await api<any>("/api/v1/singbox/user-configs", {
+      const applyRes = await api<any>("/api/v1/singbox/user-configs/save-and-apply", {
         method: "POST",
-        body: JSON.stringify({ name: customName, content, overwrite: true }),
+        body: JSON.stringify({ name: customName, content, restart: true }),
       });
-      const path = saveRes?.data?.path || `configs/singbox/user_configs/${customName}`;
-      await api<any>("/api/v1/singbox/user-configs/apply", {
-        method: "POST",
-        body: JSON.stringify({ path, restart: true }),
-      });
-      setMessage(`已应用独立自定义配置：${path}`);
+      const path = applyRes?.data?.path || `configs/singbox/user_configs/${customName}`;
+      setMessage(`已原子校验并应用独立自定义配置：${path}`);
       window.dispatchEvent(new CustomEvent("msf:proxy-core-changed"));
       await load();
     } catch (err) {

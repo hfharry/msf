@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -34,4 +35,16 @@ func TestCLISwitchCoreAndLogs(t *testing.T) {
 	if err := run([]string{"switch-core", "-c", dir, "invalid"}); err == nil {
 		t.Fatal("expected invalid switch-core target to fail")
 	}
+
+	// Half-dead guard: if a live PID exists while no control socket is reachable, switch-core must refuse to spawn an unsupervised child.
+	if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "data", "mihomo.pid"), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"switch-core", "-c", dir, "singbox"}); err == nil || !strings.Contains(err.Error(), "control socket") {
+		t.Fatalf("expected half-dead switch-core refusal mentioning control socket, got: %v", err)
+	}
+	_ = os.Remove(filepath.Join(dir, "data", "mihomo.pid"))
 }

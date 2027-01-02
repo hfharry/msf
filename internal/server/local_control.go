@@ -1,14 +1,18 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -16,6 +20,10 @@ const (
 	localControlSockRelPath = "data/msf-control.sock"
 	localControlAddrRelPath = "data/msf-control.addr"
 )
+
+// ErrLocalControlUnavailable indicates that no running MSF supervisor is
+// reachable via the local Unix Domain Socket for the given dataDir.
+var ErrLocalControlUnavailable = errors.New("msf local control socket is not available")
 
 // StartLocalControlSocket binds a local-only Unix Domain Socket so helper
 // subcommands (such as `msf cloudflare-redirect`) can ask the running MSF
@@ -78,6 +86,7 @@ func (a *App) StartLocalControlSocket() error {
 
 	controlMux := http.NewServeMux()
 	controlMux.HandleFunc("POST /control/v1/mosdns/restart", a.handleLocalControlMosDNSRestart)
+	controlMux.HandleFunc("POST /control/v1/proxy/switch-core", a.handleLocalControlProxyCoreSwitch)
 
 	srv := &http.Server{
 		Handler:           controlMux,
@@ -143,4 +152,87 @@ func (a *App) handleLocalControlMosDNSRestart(w http.ResponseWriter, r *http.Req
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"restarted": true})
+}
+
+func (a *App) handleLocalControlProxyCoreSwitch(w http.ResponseWriter, r *http.Request) {
+	var req SwitchProxyCoreRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	res, err := a.SwitchProxyCore(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "proxy_core_switch_failed", err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+// RequestLocalProxyCoreSwitch delegates a proxy-core hot-switch request to the
+// running MSF supervisor over its local Unix Domain Socket so child processes
+// stay supervised under the daemon's ServiceManager.
+func RequestLocalProxyCoreSwitch(ctx context.Context, dataDir string, req SwitchProxyCoreRequest) (*SwitchProxyCoreResult, error) {
+	addrBytes, err := os.ReadFile(filepath.Join(dataDir, localControlAddrRelPath))
+	if err != nil {
+		return nil, ErrLocalControlUnavailable
+	}
+	sockPath := strings.TrimSpace(string(addrBytes))
+	if sockPath == "" {
+		return nil, ErrLocalControlUnavailable
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+
+	dialed := false
+	transport := &http.Transport{
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			conn, dErr := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dialCtx, "unix", sockPath)
+			if dErr == nil {
+				dialed = true
+			}
+			return conn, dErr
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/control/v1/proxy/switch-core", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Transport: transport}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		if !dialed {
+			return nil, fmt.Errorf("%w: %v", ErrLocalControlUnavailable, err)
+		}
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		var errResp struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &errResp) == nil && strings.TrimSpace(errResp.Error) != "" {
+			return nil, errors.New(strings.TrimSpace(errResp.Error))
+		}
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = resp.Status
+		}
+		return nil, fmt.Errorf("local control switch-core failed: %s", msg)
+	}
+	var res SwitchProxyCoreResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("decode local control switch-core response: %w", err)
+	}
+	return &res, nil
 }
