@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { PageHeader } from "@/components/layout/PageHeader";
+import { DualCoreSwitchCard } from "@/components/proxy/DualCoreSwitchCard";
 import { GlassSurface } from "@/components/liquid-glass/GlassSurface";
 import { SolidPlate } from "@/components/liquid-glass/SolidPlate";
 import {
@@ -560,7 +561,7 @@ export default function MihomoOverviewPage() {
       <div className="space-y-6 pb-4 pt-20 pr-1 animate-fade-in md:pt-[85px]">
         <PageHeader
           icon={ChartColumn}
-          title="Mihomo 概览"
+          title={apiData<any>(overview.data, {}).active_core === "singbox" ? "Sing-Box 概览" : "Mihomo 概览"}
           description="代理服务运行状态、流量与核心指标"
           actions={(
             <>
@@ -593,6 +594,8 @@ export default function MihomoOverviewPage() {
             </>
           )}
         />
+
+        <DualCoreSwitchCard compact onSwitched={() => void overview.reload()} />
 
         <OverviewStatCards
           chartsReady={secondaryReady}

@@ -35,7 +35,7 @@ export const navItems: NavItem[] = [
     ],
   },
   {
-    label: "Mihomo",
+    label: "代理核心",
     href: "/mihomo",
     icon: Network,
     children: [

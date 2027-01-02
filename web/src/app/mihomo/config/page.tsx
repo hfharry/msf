@@ -24,6 +24,7 @@ import { AppShell } from "@/components/AppShell";
 import { WorkbenchHeader } from "@/components/layout/WorkbenchHeader";
 import { ModalViewport } from "@/components/liquid-glass/ModalViewport";
 import { useToaster, ToastStack } from "@/components/Toaster";
+import { SingBoxConfigPanel } from "@/components/proxy/SingBoxConfigPanel";
 const YamlEditor = lazy(() => import("@/components/mihomo/YamlEditor").then((module) => ({ default: module.YamlEditor })));
 import { api, apiList, formatBytes, formatPercent } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -174,6 +175,7 @@ export default function MihomoConfigPage() {
   const [version, setVersion] = useState("");
   const [dirty, setDirty] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [coreTab, setCoreTab] = useState<"mihomo" | "singbox">("mihomo");
   const [saving, setSaving] = useState(false);
   const [acting, setActing] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
@@ -555,7 +557,7 @@ export default function MihomoConfigPage() {
         <WorkbenchHeader
           icon={FileCode}
           title="Mihomo 配置管理"
-          description="配置文件、运行状态与服务控制"
+          description="双核心配置文件、自动编译预览与校验"
           status={(
             <>
               <span
@@ -604,6 +606,31 @@ export default function MihomoConfigPage() {
           )}
         />
 
+        <div className="inline-flex rounded-xl border border-border/70 bg-muted/40 p-1">
+          <button
+            type="button"
+            onClick={() => setCoreTab("mihomo")}
+            className={cn(
+              "rounded-lg px-3 py-1.5 text-xs font-medium transition",
+              coreTab === "mihomo" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            Mihomo (YAML)
+          </button>
+          <button
+            type="button"
+            onClick={() => setCoreTab("singbox")}
+            className={cn(
+              "rounded-lg px-3 py-1.5 text-xs font-medium transition",
+              coreTab === "singbox" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            Sing-Box (JSON)
+          </button>
+        </div>
+
+        {coreTab === "singbox" ? <SingBoxConfigPanel /> : (
+        <>
         <div className="overflow-hidden rounded-xl border border-border/60 bg-card shadow-sm">
           <div className="flex items-center gap-2 border-b border-border/50 px-4 py-3">
             <h3 className="font-semibold text-foreground">配置文件编辑器</h3>
@@ -755,6 +782,8 @@ export default function MihomoConfigPage() {
             </div>
           </div>
         </div>
+        </>
+        )}
       </div>
 
       {fullscreen && (

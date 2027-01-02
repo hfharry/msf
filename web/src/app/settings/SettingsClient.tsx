@@ -39,6 +39,7 @@ import { AppShell } from "@/components/AppShell";
 import { UsersSettingsPanel } from "@/app/users/page";
 import { ToastStack, useToaster } from "@/components/Toaster";
 import { GlassSurface } from "@/components/liquid-glass/GlassSurface";
+import { DualCoreSwitchCard } from "@/components/proxy/DualCoreSwitchCard";
 import { ModalViewport } from "@/components/liquid-glass/ModalViewport";
 import { SolidPlate } from "@/components/liquid-glass/SolidPlate";
 import { api, apiData, apiList, clearSession } from "@/lib/api";
@@ -1447,6 +1448,7 @@ function SystemTab({ showToast, isAdmin }: { showToast: (message: string) => voi
 
   return (
     <div className="space-y-4">
+      <DualCoreSwitchCard compact />
       <Card title="系统配置" Icon={Settings}>
         <div className="grid gap-4 md:grid-cols-[460px_auto] md:items-center md:justify-start">
           <div>
