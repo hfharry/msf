@@ -203,8 +203,9 @@ func (a *App) handleSingBoxCompilePreview(w http.ResponseWriter, r *http.Request
 	}
 	cfg.defaults()
 	res, err := a.CompileMihomoToSingBox(r.Context(), cfg, SingBoxCompileOptions{
-		WriteFiles:       false,
-		SourceMihomoYAML: req.SourceMihomoYAML,
+		WriteFiles:             false,
+		SourceMihomoYAML:       req.SourceMihomoYAML,
+		AllowPreviewIncomplete: true,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "compile_failed", err.Error())

@@ -650,9 +650,13 @@ func compileSingBoxGroups(
 		}
 	}
 	allNodeNames := make([]string, 0, len(nodes))
+	allRawNodeNames := make([]string, 0, len(nodes))
 	for _, n := range nodes {
-		if name := strings.TrimSpace(sbStr(n["name"])); name != "" && validNodeTags[name] {
-			allNodeNames = append(allNodeNames, name)
+		if name := strings.TrimSpace(sbStr(n["name"])); name != "" {
+			allRawNodeNames = append(allRawNodeNames, name)
+			if validNodeTags[name] {
+				allNodeNames = append(allNodeNames, name)
+			}
 		}
 	}
 
@@ -663,10 +667,22 @@ func compileSingBoxGroups(
 		if name == "" {
 			continue
 		}
+		explicitProxies := toStringList(g["proxies"])
+		for _, ep := range explicitProxies {
+			upper := strings.ToUpper(strings.TrimSpace(ep))
+			if upper == "REJECT" || upper == "REJECT-DROP" {
+				report.BlockingErrors = append(report.BlockingErrors, fmt.Sprintf("group %q includes %s action member which cannot be faithfully represented in sing-box selector", name, upper))
+			}
+		}
 		members := resolveGroupMembers(g, allNodeNames, providerNodes, validNodeTags, validGroupTags, nodeTypeByTag, skippedNames)
+		rawMembersCount := countRawGroupCandidates(g, allRawNodeNames, providerNodes, validNodeTags, validGroupTags, nodeTypeByTag, skippedNames)
 		if len(members) == 0 {
+			if rawMembersCount > 0 || len(explicitProxies) > 0 {
+				report.BlockingErrors = append(report.BlockingErrors, fmt.Sprintf("group %q lost all compatible members during sing-box compilation", name))
+			} else {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("group %q had no matching nodes in source config; fell back to DIRECT", name))
+			}
 			members = []string{"DIRECT"}
-			report.Warnings = append(report.Warnings, fmt.Sprintf("group %q had no compatible members; fell back to DIRECT", name))
 		}
 		urlVal := firstNonEmpty(sbStr(g["url"]), "https://www.gstatic.com/generate_204")
 		intervalVal := formatSingBoxDuration(g["interval"], "300s")
@@ -812,6 +828,83 @@ func resolveGroupMembers(
 		add(name)
 	}
 	return candidates
+}
+
+// countRawGroupCandidates counts how many members Mihomo itself would include
+// in group g before unsupported Sing-Box nodes are dropped, so compilation can
+// distinguish genuinely empty dynamic filter groups from groups emptied by
+// skipped/unsupported protocols.
+func countRawGroupCandidates(
+	g map[string]any,
+	allRawNodeNames []string,
+	providerNodes map[string][]string,
+	validNodeTags map[string]bool,
+	validGroupTags map[string]bool,
+	nodeTypeByTag map[string]string,
+	skippedNames map[string]bool,
+) int {
+	seen := map[string]bool{}
+	count := 0
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		upper := strings.ToUpper(s)
+		if upper == "PASS" || upper == "COMPATIBLE" {
+			return
+		}
+		if upper == "DIRECT" || upper == "REJECT" || upper == "REJECT-DROP" || validNodeTags[s] || validGroupTags[s] || skippedNames[s] {
+			seen[s] = true
+			count++
+		}
+	}
+	for _, name := range toStringList(g["proxies"]) {
+		add(name)
+	}
+	var dynamic []string
+	dynamicSeen := map[string]bool{}
+	addDyn := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || dynamicSeen[s] {
+			return
+		}
+		if validNodeTags[s] || skippedNames[s] {
+			dynamicSeen[s] = true
+			dynamic = append(dynamic, s)
+		}
+	}
+	if boolMapValue(g, "include-all", false) || boolMapValue(g, "include-all-proxies", false) || boolMapValue(g, "include-all-providers", false) {
+		for _, n := range allRawNodeNames {
+			addDyn(n)
+		}
+	}
+	for _, prov := range toStringList(g["use"]) {
+		for _, n := range providerNodes[prov] {
+			addDyn(n)
+		}
+	}
+	filterExpr := strings.TrimSpace(sbStr(g["filter"]))
+	excludeExpr := strings.TrimSpace(sbStr(g["exclude-filter"]))
+	excludeTypes := map[string]bool{}
+	if et := strings.TrimSpace(sbStr(g["exclude-type"])); et != "" {
+		for _, part := range strings.Split(et, "|") {
+			excludeTypes[strings.ToLower(strings.TrimSpace(part))] = true
+		}
+	}
+	for _, name := range dynamic {
+		if len(excludeTypes) > 0 && excludeTypes[strings.ToLower(nodeTypeByTag[name])] {
+			continue
+		}
+		if filterExpr != "" && !pcreMatch(filterExpr, name) {
+			continue
+		}
+		if excludeExpr != "" && pcreMatch(excludeExpr, name) {
+			continue
+		}
+		add(name)
+	}
+	return count
 }
 
 // pcreMatch evaluates Mihomo PCRE expressions (including lookahead/lookbehind)

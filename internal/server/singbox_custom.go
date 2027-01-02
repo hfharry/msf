@@ -92,7 +92,10 @@ func (a *App) prepareSingBoxRuntimeConfig() error {
 	cfg.defaults()
 
 	if a.singboxConfigMode() != "custom" {
-		_, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{WriteFiles: true})
+		_, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{
+			WriteFiles:           true,
+			FetchMissingRuleSets: true,
+		})
 		return err
 	}
 

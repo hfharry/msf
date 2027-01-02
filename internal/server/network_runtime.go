@@ -202,7 +202,7 @@ func (a *App) stopNewlyStartedServices(ctx context.Context, names []string) {
 
 func (a *App) setMihomoRuntimeMode(mode string) error {
 	mode = strings.ToLower(strings.TrimSpace(mode))
-	if mode != "rule" && mode != "direct" {
+	if mode != "rule" && mode != "direct" && mode != "global" {
 		return fmt.Errorf("unsupported Mihomo runtime mode %q", mode)
 	}
 	body := []byte(fmt.Sprintf(`{"mode":%q}`, mode))

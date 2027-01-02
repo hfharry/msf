@@ -254,7 +254,10 @@ func (a *App) writeGeneratedConfigs(cfg SetupConfig) error {
 		}
 	}
 	if a.singboxConfigMode() != "custom" && cfg.ProxyCore != "none" {
-		if _, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{WriteFiles: true}); err != nil {
+		if _, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{
+			WriteFiles:           true,
+			FetchMissingRuleSets: cfg.ProxyCore == "singbox",
+		}); err != nil {
 			if cfg.ProxyCore == "singbox" {
 				return fmt.Errorf("compile sing-box config: %w", err)
 			}

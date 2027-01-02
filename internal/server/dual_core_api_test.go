@@ -68,9 +68,22 @@ func TestDualCoreProxyAPIAndRBAC(t *testing.T) {
 		t.Fatalf("compile-preview must not switch active core, got %q", a.activeProxyCore())
 	}
 
-	// Admin can switch core while runtime is stopped (with fake sing-box binary).
+	// Admin switch when a required rule-set is missing and unreachable must be rejected at preflight (400) rather than writing an empty placeholder.
 	a.persistNetworkRuntimeDesired(runtimeStateStopped)
 	writeFakeCoreBinary(t, filepath.Join(a.DataDir, "data/binaries/singbox/sing-box"), `if [ "$1" = "check" ]; then exit 0; fi; exit 0`)
+	missingYAML := "rule-providers:\n  corp:\n    type: http\n    behavior: domain\n    path: ./absent.yaml\n    url: http://127.0.0.1:1/absent.yaml\nrules:\n  - RULE-SET,corp,REJECT\n  - MATCH,DIRECT\n"
+	if err := a.writeTextFileDirect(mihomoActiveConfigRelPath, missingYAML); err != nil {
+		t.Fatal(err)
+	}
+	swBlocked := requestJSON(t, a, http.MethodPost, "/api/v1/proxy/core/switch", adminToken, map[string]any{"target": "singbox", "auto_install": false})
+	if swBlocked.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when required rule-set is missing/unreachable, got status=%d body=%s", swBlocked.Code, swBlocked.Body.String())
+	}
+
+	// Admin can switch core cleanly while runtime is stopped when Mihomo config is self-contained.
+	if err := a.writeTextFileDirect(mihomoActiveConfigRelPath, "rules:\n  - MATCH,DIRECT\n"); err != nil {
+		t.Fatal(err)
+	}
 	sw := requestJSON(t, a, http.MethodPost, "/api/v1/proxy/core/switch", adminToken, map[string]any{"target": "singbox", "auto_install": false})
 	if sw.Code != http.StatusOK || !strings.Contains(sw.Body.String(), `"active_core":"singbox"`) {
 		t.Fatalf("admin switch failed status=%d body=%s", sw.Code, sw.Body.String())
@@ -124,6 +137,12 @@ func TestDoctorAndBackupRestoreDualCore(t *testing.T) {
 	if _, err := a.insertSetupSnapshot(cfg, true); err != nil {
 		t.Fatal(err)
 	}
+	// Use a self-contained custom Mihomo config so this offline unit test never depends on external HTTP rule-provider downloads.
+	if err := a.writeTextFileDirect("configs/mihomo/user_configs/offline.yaml", "mode: rule\nrules:\n  - MATCH,DIRECT\n"); err != nil {
+		t.Fatal(err)
+	}
+	a.setMihomoConfigMode("custom")
+	a.setSetting(mihomoAppliedUserConfigKey, "configs/mihomo/user_configs/offline.yaml")
 	if err := a.writeGeneratedConfigs(cfg); err != nil {
 		t.Fatal(err)
 	}

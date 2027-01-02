@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -22,11 +23,36 @@ func (a *App) compileSingBoxRuleSets(
 	report *SingBoxCompileReport,
 ) ([]any, map[string]string) {
 	providers := toMap(mihomo["rule-providers"])
+	referenced := collectReferencedRuleSets(mihomo)
 	ruleSets := []any{}
 	localFiles := map[string]string{}
 	baseDir := filepath.Join(a.DataDir, "configs", "mihomo")
+	nowISO := time.Now().UTC().Format(time.RFC3339)
 
-	for _, tag := range sortedMapKeys(providers) {
+	type pendingFetch struct {
+		tag      string
+		behavior string
+		rawURL   string
+		safeName string
+		rawBytes []byte
+		fetchErr error
+	}
+	var toFetch []*pendingFetch
+	tagOrder := sortedMapKeys(providers)
+
+	type resolvedProvider struct {
+		tag      string
+		entry    map[string]any
+		stat     RuleSetCompileStat
+		pending  *pendingFetch
+		safeName string
+		behavior string
+		rawURL   string
+		rawCount int
+	}
+	resolved := make([]*resolvedProvider, 0, len(tagOrder))
+
+	for _, tag := range tagOrder {
 		pMap := toMap(providers[tag])
 		rawURL := strings.TrimSpace(sbStr(pMap["url"]))
 		format := strings.ToLower(strings.TrimSpace(sbStr(pMap["format"])))
@@ -38,40 +64,256 @@ func (a *App) compileSingBoxRuleSets(
 			srsURL := mapMRSToSRSURL(rawURL)
 			if srsURL != "" {
 				srsURL = a.EffectiveDownloadURL(srsURL)
-				ruleSets = append(ruleSets, map[string]any{
-					"type":   "remote",
-					"tag":    tag,
-					"format": "binary",
-					"url":    srsURL,
+				resolved = append(resolved, &resolvedProvider{
+					tag: tag,
+					entry: map[string]any{
+						"type":   "remote",
+						"tag":    tag,
+						"format": "binary",
+						"url":    srsURL,
+					},
+					stat: RuleSetCompileStat{
+						Tag:             tag,
+						Source:          "remote_srs",
+						RawCount:        -1,
+						EffectiveCount:  -1,
+						LastSucceededAt: nowISO,
+					},
 				})
 				continue
 			}
 		}
 
-		// Local YAML / text / .list rule-providers -> convert to Sing-Box v3 headless rule-set JSON.
+		safeName := safeFilename(tag) + ".json"
 		var rawContent []byte
+		var readErr error
 		if relPath != "" {
 			if fullPath := resolveMihomoRelativePath(baseDir, relPath); fullPath != "" {
-				rawContent, _ = os.ReadFile(fullPath)
+				rawContent, readErr = os.ReadFile(fullPath)
 			}
 		}
-		if len(rawContent) == 0 && opts.FetchMissingRuleSets && strings.HasPrefix(rawURL, "http") {
-			fetchURL := a.EffectiveDownloadURL(rawURL)
-			if fetched, err := fetchRuleSetWithTimeout(ctx, fetchURL, 5*time.Second); err == nil {
-				rawContent = fetched
+		if len(rawContent) > 0 {
+			headlessJSON, rawCount, effectiveCount := convertClashRuleProviderToSingBox(rawContent, behavior)
+			if effectiveCount > 0 {
+				stat := RuleSetCompileStat{
+					Tag:             tag,
+					Source:          "local_file",
+					RawCount:        rawCount,
+					EffectiveCount:  effectiveCount,
+					LastSucceededAt: nowISO,
+				}
+				localFiles[filepath.ToSlash(filepath.Join(singboxRulesRelDir, safeName))] = headlessJSON
+				if metaBytes, err := json.MarshalIndent(stat, "", "  "); err == nil {
+					localFiles[filepath.ToSlash(filepath.Join(singboxRulesRelDir, safeFilename(tag)+".meta.json"))] = string(append(metaBytes, '\n'))
+				}
+				resolved = append(resolved, &resolvedProvider{
+					tag: tag,
+					entry: map[string]any{
+						"type":   "local",
+						"tag":    tag,
+						"format": "source",
+						"path":   "./rules/" + safeName,
+					},
+					stat: stat,
+				})
+				continue
 			}
 		}
-		headlessJSON := convertClashRuleProviderToSingBoxJSON(rawContent, behavior)
-		safeName := safeFilename(tag) + ".json"
-		localFiles[filepath.ToSlash(filepath.Join(singboxRulesRelDir, safeName))] = headlessJSON
-		ruleSets = append(ruleSets, map[string]any{
-			"type":   "local",
-			"tag":    tag,
-			"format": "source",
-			"path":   "./rules/" + safeName,
-		})
+
+		rp := &resolvedProvider{
+			tag:      tag,
+			safeName: safeName,
+			behavior: behavior,
+			rawURL:   rawURL,
+		}
+		if readErr != nil && !os.IsNotExist(readErr) {
+			rp.stat.Error = readErr.Error()
+		}
+		if opts.FetchMissingRuleSets && strings.HasPrefix(rawURL, "http") {
+			pf := &pendingFetch{tag: tag, behavior: behavior, rawURL: rawURL, safeName: safeName}
+			rp.pending = pf
+			toFetch = append(toFetch, pf)
+		}
+		resolved = append(resolved, rp)
+	}
+
+	// Fetch missing HTTP rule-sets concurrently with bounded workers & total budget.
+	if len(toFetch) > 0 {
+		fetchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for _, item := range toFetch {
+			wg.Add(1)
+			go func(pf *pendingFetch) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-fetchCtx.Done():
+					pf.fetchErr = fetchCtx.Err()
+					return
+				}
+				fetchURL := a.EffectiveDownloadURL(pf.rawURL)
+				pf.rawBytes, pf.fetchErr = fetchRuleSetWithTimeout(fetchCtx, fetchURL, 4*time.Second)
+			}(item)
+		}
+		wg.Wait()
+	}
+
+	for _, rp := range resolved {
+		if rp.entry != nil {
+			ruleSets = append(ruleSets, rp.entry)
+			report.RuleSets = append(report.RuleSets, rp.stat)
+			continue
+		}
+
+		if rp.pending != nil && rp.pending.fetchErr == nil && len(rp.pending.rawBytes) > 0 {
+			headlessJSON, rawCount, effectiveCount := convertClashRuleProviderToSingBox(rp.pending.rawBytes, rp.behavior)
+			if effectiveCount > 0 {
+				stat := RuleSetCompileStat{
+					Tag:             rp.tag,
+					Source:          "remote_fetched",
+					RawCount:        rawCount,
+					EffectiveCount:  effectiveCount,
+					LastSucceededAt: nowISO,
+				}
+				localFiles[filepath.ToSlash(filepath.Join(singboxRulesRelDir, rp.safeName))] = headlessJSON
+				if metaBytes, err := json.MarshalIndent(stat, "", "  "); err == nil {
+					localFiles[filepath.ToSlash(filepath.Join(singboxRulesRelDir, safeFilename(rp.tag)+".meta.json"))] = string(append(metaBytes, '\n'))
+				}
+				ruleSets = append(ruleSets, map[string]any{
+					"type":   "local",
+					"tag":    rp.tag,
+					"format": "source",
+					"path":   "./rules/" + rp.safeName,
+				})
+				report.RuleSets = append(report.RuleSets, stat)
+				continue
+			}
+		}
+
+		// Fall back to previously verified cached compiled rule-set on disk (never placeholder).
+		if cachedStat, ok := loadVerifiedSingBoxRuleSetCache(a.DataDir, rp.tag, rp.safeName); ok {
+			ruleSets = append(ruleSets, map[string]any{
+				"type":   "local",
+				"tag":    rp.tag,
+				"format": "source",
+				"path":   "./rules/" + rp.safeName,
+			})
+			report.RuleSets = append(report.RuleSets, cachedStat)
+			continue
+		}
+
+		errMsg := rp.stat.Error
+		if errMsg == "" && rp.pending != nil && rp.pending.fetchErr != nil {
+			errMsg = rp.pending.fetchErr.Error()
+		}
+		if errMsg == "" {
+			errMsg = "local rule file missing or empty"
+		}
+		stat := RuleSetCompileStat{
+			Tag:            rp.tag,
+			Source:         "missing",
+			RawCount:       rp.rawCount,
+			EffectiveCount: 0,
+			Error:          errMsg,
+		}
+		report.RuleSets = append(report.RuleSets, stat)
+		if referenced[rp.tag] {
+			report.BlockingErrors = append(report.BlockingErrors, fmt.Sprintf("required rule-set %q is missing or empty (%s)", rp.tag, errMsg))
+		} else {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("unreferenced rule-set %q is missing or empty (%s)", rp.tag, errMsg))
+		}
 	}
 	return ruleSets, localFiles
+}
+
+func collectReferencedRuleSets(mihomo map[string]any) map[string]bool {
+	refs := map[string]bool{}
+	scanAtom := func(expr string) {
+		parts := strings.Split(strings.TrimSpace(expr), ",")
+		if len(parts) >= 2 && strings.EqualFold(strings.TrimSpace(parts[0]), "RULE-SET") {
+			if tag := strings.TrimSpace(parts[1]); tag != "" {
+				refs[tag] = true
+			}
+		}
+	}
+	for _, raw := range toStringList(mihomo["rules"]) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		upper := strings.ToUpper(raw)
+		if strings.HasPrefix(upper, "AND,") || strings.HasPrefix(upper, "OR,") || strings.HasPrefix(upper, "NOT,") {
+			for _, sub := range splitTopLevelParenGroups(raw) {
+				sub = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(sub), ")"), "(")
+				for _, inner := range splitTopLevelParenGroups(sub) {
+					scanAtom(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(inner), ")"), "("))
+				}
+				scanAtom(sub)
+			}
+			continue
+		}
+		scanAtom(raw)
+	}
+	return refs
+}
+
+func loadVerifiedSingBoxRuleSetCache(dataDir, tag, safeName string) (RuleSetCompileStat, bool) {
+	jsonPath := filepath.Join(dataDir, singboxRulesRelDir, safeName)
+	data, err := os.ReadFile(jsonPath)
+	if err != nil || len(data) == 0 {
+		return RuleSetCompileStat{}, false
+	}
+	if strings.Contains(string(data), "__msf_empty_placeholder__") {
+		return RuleSetCompileStat{}, false
+	}
+	var doc struct {
+		Version int              `json:"version"`
+		Rules   []map[string]any `json:"rules"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil || doc.Version < 1 || len(doc.Rules) == 0 {
+		return RuleSetCompileStat{}, false
+	}
+	effective := 0
+	for _, r := range doc.Rules {
+		for _, v := range r {
+			if arr, ok := v.([]any); ok {
+				effective += len(arr)
+			} else if v != nil {
+				effective++
+			}
+		}
+	}
+	if effective == 0 {
+		return RuleSetCompileStat{}, false
+	}
+	stat := RuleSetCompileStat{
+		Tag:            tag,
+		Source:         "verified_cache",
+		RawCount:       effective,
+		EffectiveCount: effective,
+	}
+	metaPath := filepath.Join(dataDir, singboxRulesRelDir, safeFilename(tag)+".meta.json")
+	if metaRaw, err := os.ReadFile(metaPath); err == nil {
+		var saved RuleSetCompileStat
+		if json.Unmarshal(metaRaw, &saved) == nil {
+			if saved.RawCount > 0 {
+				stat.RawCount = saved.RawCount
+			}
+			if saved.EffectiveCount > 0 {
+				stat.EffectiveCount = saved.EffectiveCount
+			}
+			stat.LastSucceededAt = saved.LastSucceededAt
+		}
+	}
+	if stat.LastSucceededAt == "" {
+		if fi, err := os.Stat(jsonPath); err == nil {
+			stat.LastSucceededAt = fi.ModTime().UTC().Format(time.RFC3339)
+		}
+	}
+	return stat, true
 }
 
 func mapMRSToSRSURL(raw string) string {
@@ -102,7 +344,10 @@ func fetchRuleSetWithTimeout(ctx context.Context, rawURL string, timeout time.Du
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: timeout}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DisableKeepAlives = true
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Timeout: timeout, Transport: tr}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -115,6 +360,11 @@ func fetchRuleSetWithTimeout(ctx context.Context, rawURL string, timeout time.Du
 }
 
 func convertClashRuleProviderToSingBoxJSON(raw []byte, behavior string) string {
+	out, _, _ := convertClashRuleProviderToSingBox(raw, behavior)
+	return out
+}
+
+func convertClashRuleProviderToSingBox(raw []byte, behavior string) (string, int, int) {
 	var lines []string
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed != "" {
@@ -207,55 +457,75 @@ func convertClashRuleProviderToSingBoxJSON(raw []byte, behavior string) string {
 		}
 	}
 
+	effectiveCount := 0
 	rule := map[string]any{}
 	if len(domains) > 0 {
-		rule["domain"] = uniqueStrings(domains)
+		u := uniqueStrings(domains)
+		rule["domain"] = u
+		effectiveCount += len(u)
 	}
 	if len(domainSuffixes) > 0 {
-		rule["domain_suffix"] = uniqueStrings(domainSuffixes)
+		u := uniqueStrings(domainSuffixes)
+		rule["domain_suffix"] = u
+		effectiveCount += len(u)
 	}
 	if len(domainKeywords) > 0 {
-		rule["domain_keyword"] = uniqueStrings(domainKeywords)
+		u := uniqueStrings(domainKeywords)
+		rule["domain_keyword"] = u
+		effectiveCount += len(u)
 	}
 	if len(domainRegex) > 0 {
-		rule["domain_regex"] = uniqueStrings(domainRegex)
+		u := uniqueStrings(domainRegex)
+		rule["domain_regex"] = u
+		effectiveCount += len(u)
 	}
 	if len(ipCIDRs) > 0 {
-		rule["ip_cidr"] = uniqueStrings(ipCIDRs)
+		u := uniqueStrings(ipCIDRs)
+		rule["ip_cidr"] = u
+		effectiveCount += len(u)
 	}
 	if len(srcIPCIDRs) > 0 {
-		rule["source_ip_cidr"] = uniqueStrings(srcIPCIDRs)
+		u := uniqueStrings(srcIPCIDRs)
+		rule["source_ip_cidr"] = u
+		effectiveCount += len(u)
 	}
 	if len(processNames) > 0 {
-		rule["process_name"] = uniqueStrings(processNames)
+		u := uniqueStrings(processNames)
+		rule["process_name"] = u
+		effectiveCount += len(u)
 	}
 	if len(networks) > 0 {
-		rule["network"] = uniqueStrings(networks)
+		u := uniqueStrings(networks)
+		rule["network"] = u
+		effectiveCount += len(u)
 	}
 	if len(ports) > 0 {
 		rule["port"] = ports
+		effectiveCount += len(ports)
 	}
 	if len(portRanges) > 0 {
-		rule["port_range"] = uniqueStrings(portRanges)
+		u := uniqueStrings(portRanges)
+		rule["port_range"] = u
+		effectiveCount += len(u)
 	}
 	if len(srcPorts) > 0 {
 		rule["source_port"] = srcPorts
+		effectiveCount += len(srcPorts)
 	}
 	if len(srcPortRanges) > 0 {
-		rule["source_port_range"] = uniqueStrings(srcPortRanges)
+		u := uniqueStrings(srcPortRanges)
+		rule["source_port_range"] = u
+		effectiveCount += len(u)
 	}
 
-	rules := []any{}
-	if len(rule) > 0 {
-		rules = append(rules, rule)
-	} else {
-		rules = append(rules, map[string]any{"domain": []string{"__msf_empty_placeholder__.invalid"}})
+	if effectiveCount == 0 {
+		return "", len(lines), 0
 	}
 	out, _ := json.MarshalIndent(map[string]any{
 		"version": 3,
-		"rules":   rules,
+		"rules":   []any{rule},
 	}, "", "  ")
-	return string(append(out, '\n'))
+	return string(append(out, '\n')), len(lines), effectiveCount
 }
 
 func (a *App) compileSingBoxRouteRules(
@@ -298,11 +568,17 @@ func (a *App) compileSingBoxRouteRules(
 		// Handle logical rules: AND,((...),(...)),TARGET / OR / NOT
 		upper := strings.ToUpper(raw)
 		if strings.HasPrefix(upper, "AND,") || strings.HasPrefix(upper, "OR,") || strings.HasPrefix(upper, "NOT,") {
-			if rule, ok := parseLogicalClashRule(raw, validTargets, ensureGeoRuleSet); ok {
+			rule, parsed, skippedPass := parseLogicalClashRule(raw, validTargets, ensureGeoRuleSet, report)
+			if skippedPass {
+				continue
+			}
+			if parsed {
 				out = append(out, rule)
 				continue
 			}
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped unparseable logical rule: %s", raw))
+			msg := fmt.Sprintf("unparseable or unsupported logical rule: %s", raw)
+			report.Warnings = append(report.Warnings, msg)
+			report.BlockingErrors = append(report.BlockingErrors, msg)
 			continue
 		}
 
@@ -322,10 +598,17 @@ func (a *App) compileSingBoxRouteRules(
 		target := strings.TrimSpace(parts[2])
 		rule := buildSingBoxMatcher(kind, val, ensureGeoRuleSet)
 		if rule == nil {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped unsupported rule type %s in %q", kind, raw))
+			msg := fmt.Sprintf("unsupported rule type %s in %q", kind, raw)
+			report.Warnings = append(report.Warnings, msg)
+			report.BlockingErrors = append(report.BlockingErrors, msg)
 			continue
 		}
-		if !applyRuleTarget(rule, target, validTargets) {
+		if kind == "RULE-SET" && !registeredRS[val] {
+			msg := fmt.Sprintf("rule %q references unavailable rule-set %q", raw, val)
+			report.BlockingErrors = append(report.BlockingErrors, msg)
+			continue
+		}
+		if !applyRuleTarget(rule, target, validTargets, raw, report) {
 			continue
 		}
 		out = append(out, rule)
@@ -394,7 +677,7 @@ func buildSingBoxMatcher(kind, val string, ensureGeoRuleSet func(kind, name stri
 	}
 }
 
-func applyRuleTarget(rule map[string]any, target string, validTargets map[string]bool) bool {
+func applyRuleTarget(rule map[string]any, target string, validTargets map[string]bool, rawRule string, report *SingBoxCompileReport) bool {
 	upper := strings.ToUpper(strings.TrimSpace(target))
 	switch upper {
 	case "REJECT":
@@ -409,17 +692,19 @@ func applyRuleTarget(rule map[string]any, target string, validTargets map[string
 	default:
 		if validTargets[target] {
 			rule["outbound"] = target
-		} else {
-			rule["outbound"] = "DIRECT"
+			return true
 		}
-		return true
+		if report != nil {
+			report.BlockingErrors = append(report.BlockingErrors, fmt.Sprintf("rule %q targets unavailable or unsupported outbound %q", rawRule, target))
+		}
+		return false
 	}
 }
 
-func parseLogicalClashRule(raw string, validTargets map[string]bool, ensureGeoRuleSet func(kind, name string) string) (map[string]any, bool) {
+func parseLogicalClashRule(raw string, validTargets map[string]bool, ensureGeoRuleSet func(kind, name string) string, report *SingBoxCompileReport) (map[string]any, bool, bool) {
 	comma := strings.Index(raw, ",")
 	if comma <= 0 {
-		return nil, false
+		return nil, false, false
 	}
 	op := strings.ToUpper(strings.TrimSpace(raw[:comma]))
 	rest := strings.TrimSpace(raw[comma+1:])
@@ -441,15 +726,18 @@ func parseLogicalClashRule(raw string, validTargets map[string]bool, ensureGeoRu
 		}
 	}
 	if endIdx <= 0 {
-		return nil, false
+		return nil, false, false
 	}
 	expr := rest[1:endIdx]
 	tail := strings.TrimPrefix(strings.TrimSpace(rest[endIdx+1:]), ",")
 	targetParts := strings.Split(tail, ",")
 	if len(targetParts) == 0 || strings.TrimSpace(targetParts[0]) == "" {
-		return nil, false
+		return nil, false, false
 	}
 	target := strings.TrimSpace(targetParts[0])
+	if strings.EqualFold(target, "PASS") {
+		return nil, false, true
+	}
 
 	var subRules []any
 	for _, sub := range splitTopLevelParenGroups(expr) {
@@ -467,7 +755,7 @@ func parseLogicalClashRule(raw string, validTargets map[string]bool, ensureGeoRu
 		}
 	}
 	if len(subRules) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	mode := "and"
 	invert := false
@@ -486,10 +774,10 @@ func parseLogicalClashRule(raw string, validTargets map[string]bool, ensureGeoRu
 	if invert {
 		rule["invert"] = true
 	}
-	if !applyRuleTarget(rule, target, validTargets) {
-		return nil, false
+	if !applyRuleTarget(rule, target, validTargets, raw, report) {
+		return nil, false, false
 	}
-	return rule, true
+	return rule, true, false
 }
 
 func splitTopLevelParenGroups(expr string) []string {
