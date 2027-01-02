@@ -43,8 +43,21 @@ cd "$REPO_ROOT"
 go build -o "$WORK/msf" ./cmd/msf
 
 echo "=== [3/3] Running real dual-core live E2E suite (-race) ==="
-MSF_TEST_DUAL_CORE_LIVE=1 \
-MSF_TEST_MIHOMO_BIN="$WORK/mihomo" \
-MSF_TEST_SINGBOX_BIN="$SINGBOX_BIN" \
-MSF_TEST_MSF_BIN="$WORK/msf" \
-CGO_ENABLED=1 go test -race -v -count=1 -timeout 5m ./internal/server -run '^TestAudit080Remediation'
+# Compile the -race test binary as the unprivileged runner, then execute it
+# with CAP_NET_ADMIN/root (when not already root) so Sing-Box tproxy-in can
+# bind IP_TRANSPARENT sockets on 0.0.0.0:7896.
+CGO_ENABLED=1 go test -race -c -o "$WORK/server-race.test" ./internal/server
+if [[ "$(id -u)" -eq 0 ]]; then
+  MSF_TEST_DUAL_CORE_LIVE=1 \
+  MSF_TEST_MIHOMO_BIN="$WORK/mihomo" \
+  MSF_TEST_SINGBOX_BIN="$SINGBOX_BIN" \
+  MSF_TEST_MSF_BIN="$WORK/msf" \
+  "$WORK/server-race.test" -test.v -test.timeout=5m -test.run '^TestAudit080Remediation'
+else
+  sudo \
+    MSF_TEST_DUAL_CORE_LIVE=1 \
+    MSF_TEST_MIHOMO_BIN="$WORK/mihomo" \
+    MSF_TEST_SINGBOX_BIN="$SINGBOX_BIN" \
+    MSF_TEST_MSF_BIN="$WORK/msf" \
+    "$WORK/server-race.test" -test.v -test.timeout=5m -test.run '^TestAudit080Remediation'
+fi
