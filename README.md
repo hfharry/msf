@@ -5,21 +5,21 @@
 <h1 align="center">MSF</h1>
 
 <p align="center">
-  <strong>自托管、可审计的 MosDNS + Mihomo 管理平台</strong><br>
-  面向合法、授权网络环境，统一管理 DNS 策略、流量转发、规则、组件与运行状态。
+  <strong>自托管、可审计的 MosDNS + Mihomo / Sing-Box 双核心管理平台（Linux tarball / systemd 加固分支）</strong><br>
+  基于 <a href="https://github.com/scoltzero/msf">scoltzero/msf</a> 持续强化，面向合法、授权网络环境，统一管理 DNS 策略、双核无感切换、流量转发、规则与运维状态。
 </p>
 
 <p align="center">
-  <a href="https://github.com/scoltzero/msf/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/msf?style=flat-square&logo=github&label=Stars" alt="GitHub Stars"></a>
-  <a href="https://github.com/scoltzero/msf/forks"><img src="https://img.shields.io/github/forks/scoltzero/msf?style=flat-square&logo=github&label=Forks" alt="GitHub Forks"></a>
-  <a href="https://github.com/scoltzero/msf/releases"><img src="https://img.shields.io/github/downloads/scoltzero/msf/total?style=flat-square&label=Downloads" alt="GitHub Downloads"></a>
-  <a href="https://github.com/scoltzero/msf/releases/latest"><img src="https://img.shields.io/github/v/release/scoltzero/msf?style=flat-square&label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/hfharry/msf/stargazers"><img src="https://img.shields.io/github/stars/hfharry/msf?style=flat-square&logo=github&label=Stars" alt="GitHub Stars"></a>
+  <a href="https://github.com/hfharry/msf/forks"><img src="https://img.shields.io/github/forks/hfharry/msf?style=flat-square&logo=github&label=Forks" alt="GitHub Forks"></a>
+  <a href="https://github.com/hfharry/msf/releases"><img src="https://img.shields.io/github/downloads/hfharry/msf/total?style=flat-square&label=Downloads" alt="GitHub Downloads"></a>
+  <a href="https://github.com/hfharry/msf/releases/latest"><img src="https://img.shields.io/github/v/release/hfharry/msf?style=flat-square&label=Release" alt="Latest Release"></a>
   <a href="https://discord.gg/Fu3SBgWwRp"><img src="https://dcbadge.limes.pink/api/server/https://discord.gg/Fu3SBgWwRp?style=flat" alt="MSF Discord"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/scoltzero/msf?style=flat-square&label=License" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/hfharry/msf?style=flat-square&label=License" alt="License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/scoltzero/msf/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20Release-0969DA?style=for-the-badge&logo=github&logoColor=white" alt="下载最新版本"></a>
+  <a href="https://github.com/hfharry/msf/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20Release-0969DA?style=for-the-badge&logo=github&logoColor=white" alt="下载最新版本"></a>
   <a href="docs/install/linux.md"><img src="https://img.shields.io/badge/Documentation-Install%20Guide-334155?style=for-the-badge&logo=readthedocs&logoColor=white" alt="安装文档"></a>
   <a href="https://discord.gg/Fu3SBgWwRp"><img src="https://img.shields.io/badge/Community-Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="加入 Discord"></a>
   <a href="#support-msf"><img src="https://img.shields.io/badge/Sponsor-Alipay-1677FF?style=for-the-badge&logo=alipay&logoColor=white" alt="通过支付宝支持 MSF"></a>
@@ -34,6 +34,18 @@
 
 > [!IMPORTANT]
 > MSF 不提供代理节点、订阅、账号、访问凭据或托管代理服务，也不提供规避网络监管、内容过滤或访问控制的教程。请仅在你拥有或已获充分管理授权的网络中使用，并在部署前阅读[免责声明](DISCLAIMER.md)。
+
+## 本仓库与上游版本的差异说明
+
+本仓库（`hfharry/msf`）是基于上游 [`scoltzero/msf`](https://github.com/scoltzero/msf) 的 **Linux 专属加固分支**，保留完整开源许可与来源声明，主要功能差异如下：
+
+| 维度 | 本仓库（`hfharry/msf`）相对上游 [`scoltzero/msf`](https://github.com/scoltzero/msf) 的主要增强 |
+|---|---|
+| **平台定位** | 聚焦 **Linux（`tarball / systemd`，`amd64` / `arm64`，原生适配 `glibc` 与 Alpine `musl`）** 单一生产网关部署；保留上游跨平台源码兼容，但构建、实机内核验证与正式发布资产专注 Linux。 |
+| **`Mihomo` ↔ `Sing-Box (reF1nd)` 双核心与无感热切换** | 内置 Mihomo → Sing-Box (`reF1nd v1.14+`) 严格等价编译器（覆盖 11 种主流协议、PCRE 环视筛选、原生 `loadbalance`/`fallback`、`.mrs → .srs` 与本地已验证规则集缓存、`MATCH,REJECT` 终止拒绝动作、`clash_mode` `direct`/`global` 对齐及半段 FakeIP 防断流，不完整编译默认阻断）；支持四步零泄漏原子热切核、事务化落库失败自动补偿回滚、Custom JSON 隔离暂存预检与回滚、统一 Web「代理核心」工作台，以及 CLI `msf switch-core` 本地 Unix Socket 守护进程委派。 |
+| **Linux 数据面与网络栈加固** | 分离出站 `routing-mark: 255`（`0xff`）与 TProxy `fwmark 1` 消除回环；修复 `table inet` 下 `tproxy ip`/`tproxy ip6` 协议族、纯 IPv4 入口守卫、`mangle-forward` TCP MSS 钳制及 7,500+ 条 CN CIDR 分块多批次原子提交（根治 `nftables` `EMSGSIZE`）；新增 `/etc/resolv.conf`（含软链）与内核 `sysctl` 快照及 `ExecStopPost` / `msf network-cleanup` 精确 `pref` 无损恢复（不误删第三方策略路由）。 |
+| **`systemd` 生命周期、供应链校验与原子备份恢复** | 组件下载与 `msf update` 强制校验直连 GitHub Release API `assets[].digest`；`install.sh` 支持升级前快照 `--dry-run`、严格校验 `systemctl stop`（`MainPID == 0` 且非活动）后再执行实库迁移（活动态拒绝 `--no-start`）以及 `2s` 就绪探针失败自动回滚；按服务拆锁、进程组清理与 `SIGTERM` 优雅停机；`0600` `VACUUM INTO` 自检全量备份（自动剔除运行时缓存、回环 `PRAGMA quick_check`）、`format_version: 2` 净空恢复与 `restore-journal.json` 启动崩溃自愈。 |
+| **权限安全与运维诊断** | 收紧 `operator`/`viewer` RBAC、固定 JWT `HS256` 算法与持久化登录防爆破锁定，MosDNS API 默认收敛绑定 `127.0.0.1:9099`；新增覆盖端口、`/dev/net/tun`、`nftables`/`table 100` 与双核主备状态的 `msf doctor --json`，以及前端重型组件懒加载（移除 `echarts` 静态首屏依赖）与 SSE/WS 指数退避治理。 |
 
 > [!TIP]
 > 🆕 **新项目推荐：[ProZip](https://github.com/scoltzero/prozip)**：同一作者开发的 macOS 原生开源解压缩与归档管理工具（Swift / SwiftUI）。支持 ZIP、7Z、RAR、DMG 等格式，带 Finder 右键菜单和空格键 Quick Look 预览。欢迎试用和 Star ⭐️
@@ -61,7 +73,7 @@
 
 ## 快速开始
 
-1. 从 [Latest Release](https://github.com/scoltzero/msf/releases/latest) 下载与你的平台匹配的安装包。
+1. 从 [Latest Release](https://github.com/hfharry/msf/releases/latest) 下载与你的平台匹配的安装包。
 2. 按对应的[平台安装文档](#平台支持)完成安装。
 3. 打开 `http://<服务器IP>:7777`，完成六步初始化向导。
 4. 在你拥有或已获授权的路由器上配置 DHCP DNS 与 Fake-IP 静态路由。
