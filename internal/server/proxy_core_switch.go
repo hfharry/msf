@@ -122,8 +122,9 @@ func (a *App) SwitchProxyCore(ctx context.Context, req SwitchProxyCoreRequest) (
 	snapMode, snapGroups := a.captureProxySelectionSnapshot(previous)
 
 	// Respect stopped-runtime invariant: never start processes or touch nftables
-	// if desired state is stopped and no proxy core is currently running.
-	oldRunning := a.Services.Status(previous).Running
+	// if desired state is stopped and no proxy core is currently running or starting.
+	oldStatus := a.Services.Status(previous)
+	oldRunning := oldStatus.Running || oldStatus.Status == "starting" || oldStatus.PID > 0
 	if desired == runtimeStateStopped && !oldRunning {
 		if err := a.updateLatestSetupProxyCore(target); err != nil {
 			return nil, err

@@ -129,7 +129,7 @@ for v6, bypass in [(True, False), (True, True), (False, False), (False, True)]:
     }, token=token)
     assert st == 200 and upd.get("success") is True, f"PUT structured ({v6},{bypass}) failed: {st} {upd}"
 
-    st, ap = req("POST", "/api/v1/netlink/nftables/apply", {}, token=token)
+    st, ap = req("POST", "/api/v1/netlink/nftables/apply", None, token=token)
     assert st == 200 and ap.get("success") is True, f"nft apply ({v6},{bypass}) failed: {st} {ap}"
 
     nft_out = subprocess.check_output(["nft", "list", "table", "inet", "msf"], text=True)
@@ -160,16 +160,52 @@ for v6, bypass in [(True, False), (True, True), (False, False), (False, True)]:
     assert "15000:" in subprocess.check_output(["ip", "-N", "rule", "show"], text=True)
     assert "15001:" in subprocess.check_output(["ip", "-6", "-N", "rule", "show"], text=True)
     print(f"netns combo (v6={v6}, bypass={bypass}) PASS")
+
+# Dual-core compile preview & stopped-runtime switch to Sing-Box
+import os
+st, prev = req("POST", "/api/v1/singbox/compile-preview", {}, token=token)
+assert st == 200 and prev.get("data", {}).get("report", {}).get("compiled_groups", 0) >= 10, f"compile-preview failed: {st} {prev}"
+
+sb_bin = os.path.join(DATA_DIR, "data", "binaries", "singbox", "sing-box")
+mh_bin = os.path.join(DATA_DIR, "data", "binaries", "mihomo", "mihomo")
+for bpath in (sb_bin, mh_bin):
+    os.makedirs(os.path.dirname(bpath), exist_ok=True)
+    with open(bpath, "w") as f:
+        f.write("#!/bin/sh\nexit 0\n")
+    os.chmod(bpath, 0o755)
+st, _ = req("POST", "/api/v1/network/runtime/stop", {}, token=token)
+st, sw = req("POST", "/api/v1/proxy/core/switch", {"target": "singbox", "auto_install": False}, token=token)
+assert st == 200 and sw.get("data", {}).get("active_core") == "singbox", f"switch to singbox failed: {st} {sw}"
+rt_path = os.path.join(DATA_DIR, "configs", "singbox", "config.runtime.json")
+with open(rt_path) as f:
+    rt_doc = json.load(f)
+assert rt_doc.get("route", {}).get("default_mark") == 255, f"expected default_mark=255 in {rt_path}"
+print("dual-core compile-preview + singbox switch PASS")
 PY
 
-# Verify msf doctor --json outputs valid structured report
+# Verify msf doctor --json outputs valid structured report with proxy_core=singbox
 DOC_JSON="$("$BIN" doctor --config "$WORK/data" --json || true)"
 python3 - "$DOC_JSON" <<'PY'
 import json, sys
 report = json.loads(sys.argv[1])
 assert report.get("proxy_mode") == "nftables", report
+assert report.get("proxy_core") == "singbox", report
+checks = {c["id"]: c["status"] for c in report.get("checks", [])}
+assert checks.get("dir.configs_singbox") == "ok", checks
 assert isinstance(report.get("checks"), list) and len(report["checks"]) >= 6, report
-print(f"msf doctor --json PASS (checks={len(report['checks'])}, ok={report.get('ok')})")
+print(f"msf doctor --json PASS (proxy_core={report.get('proxy_core')}, checks={len(report['checks'])}, ok={report.get('ok')})")
+PY
+
+# Switch back to mihomo before cleanup assertions
+python3 - <<'PY'
+import json, urllib.request
+BASE = "http://127.0.0.1:18815"
+r = urllib.request.Request(BASE + "/api/v1/auth/login", data=json.dumps({"username":"admin","password":"AdminPassword123!"}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+tok = json.loads(urllib.request.urlopen(r, timeout=10).read().decode())["token"]
+sw = urllib.request.Request(BASE + "/api/v1/proxy/core/switch", data=json.dumps({"target":"mihomo","auto_install":False}).encode(), headers={"Content-Type":"application/json","Authorization":"Bearer "+tok}, method="POST")
+res = json.loads(urllib.request.urlopen(sw, timeout=10).read().decode())
+assert res.get("data", {}).get("active_core") == "mihomo", res
+print("dual-core switch back to mihomo PASS")
 PY
 
 kill "$MSF_PID"

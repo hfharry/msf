@@ -259,6 +259,18 @@ rules:
 		t.Fatalf("invalid compiled JSON: %v", err)
 	}
 
+	// Verify Sing-Box uses upper half of shared FakeIP CIDR so old Mihomo FakeIPs bypass fakeip store lookup and get sniffed cleanly.
+	if got := singboxUpperHalfCIDR("28.0.0.0/8"); got != "28.128.0.0/9" {
+		t.Fatalf("singboxUpperHalfCIDR(28.0.0.0/8) = %q, want 28.128.0.0/9", got)
+	}
+	if got := singboxUpperHalfCIDR("f2b0::/18"); got != "f2b0:2000::/19" {
+		t.Fatalf("singboxUpperHalfCIDR(f2b0::/18) = %q, want f2b0:2000::/19", got)
+	}
+	fakeIPServer := doc["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+	if fakeIPServer["inet4_range"] != "28.128.0.0/9" || fakeIPServer["inet6_range"] != "f2b0:2000::/19" {
+		t.Fatalf("compiled fakeip server should use upper halves, got %+v", fakeIPServer)
+	}
+
 	// Verify legacy InboundOptions (sniff) are absent from inbounds and live in route.rules actions.
 	inbounds := doc["inbounds"].([]any)
 	for _, raw := range inbounds {

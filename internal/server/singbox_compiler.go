@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -164,15 +165,19 @@ func (a *App) CompileMihomoToSingBox(ctx context.Context, cfg SetupConfig, opts 
 		}
 	}
 
+	// Sing-Box owns the upper half of the shared FakeIP CIDR (e.g. 28.128.0.0/9
+	// inside 28.0.0.0/8, f2b2::/19 inside f2b0::/18) so that after a hot-switch
+	// from Mihomo, connections to old Mihomo-issued FakeIPs do NOT abort with
+	// `router: missing fakeip record` before `sniff` + `sniff-override-destination`.
 	fakeIPServer := map[string]any{
 		"type":        "fakeip",
 		"tag":         "dns-fakeip",
-		"inet4_range": fakeV4,
+		"inet4_range": singboxUpperHalfCIDR(fakeV4),
 	}
 	fakeIPQueryTypes := []string{"A"}
 	fakeIPCIDRs := []string{fakeV4}
 	if cfg.EnableIPv6 {
-		fakeIPServer["inet6_range"] = fakeV6
+		fakeIPServer["inet6_range"] = singboxUpperHalfCIDR(fakeV6)
 		fakeIPQueryTypes = []string{"A", "AAAA"}
 		fakeIPCIDRs = append(fakeIPCIDRs, fakeV6)
 	}
@@ -362,6 +367,27 @@ func buildSingBoxInbounds(cfg SetupConfig) []any {
 		)
 	}
 	return inbounds
+}
+
+func singboxUpperHalfCIDR(cidr string) string {
+	p, err := netip.ParsePrefix(strings.TrimSpace(cidr))
+	if err != nil {
+		return cidr
+	}
+	p = p.Masked()
+	bits := p.Bits()
+	addr := p.Addr()
+	if addr.Is4() && bits < 31 {
+		b := addr.As4()
+		b[bits/8] |= 1 << (7 - (bits % 8))
+		return netip.PrefixFrom(netip.AddrFrom4(b), bits+1).String()
+	}
+	if addr.Is6() && bits < 127 {
+		b := addr.As16()
+		b[bits/8] |= 1 << (7 - (bits % 8))
+		return netip.PrefixFrom(netip.AddrFrom16(b), bits+1).String()
+	}
+	return p.String()
 }
 
 func mapMihomoLogLevelToSingBox(level string) string {
