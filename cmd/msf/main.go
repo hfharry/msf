@@ -1587,6 +1587,29 @@ func commandOutput(name string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func readPIDFile(path string) int {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(stringTrim(string(b)))
+	return pid
+}
+
+func liveRuntimePIDs(dataDir string) []string {
+	var alive []string
+	if pid := runtimePID(dataDir); pid > 0 && processAlive(pid) {
+		alive = append(alive, fmt.Sprintf("msf(%d)", pid))
+	}
+	for _, svc := range []string{"mosdns", "mihomo", "singbox"} {
+		pid := readPIDFile(filepath.Join(dataDir, "data", svc+".pid"))
+		if pid > 0 && processAlive(pid) {
+			alive = append(alive, fmt.Sprintf("%s(%d)", svc, pid))
+		}
+	}
+	return alive
+}
+
 func switchCoreCLI(dataDir, target string) error {
 	target = strings.ToLower(strings.TrimSpace(target))
 	if target == "sing-box" {
@@ -1595,20 +1618,41 @@ func switchCoreCLI(dataDir, target string) error {
 	if target != "mihomo" && target != "singbox" {
 		return fmt.Errorf("invalid proxy core %q (expected mihomo or singbox)", target)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	autoInstall := false
+	req := server.SwitchProxyCoreRequest{Target: target, AutoInstall: &autoInstall}
+
+	// Prefer delegating to the running MSF supervisor over its local Unix Domain
+	// Socket so child processes remain supervised by the active ServiceManager.
+	res, err := server.RequestLocalProxyCoreSwitch(ctx, dataDir, req)
+	if err == nil {
+		fmt.Printf("switched: %s -> %s (switched=%t mode=%s groups=%d duration=%dms via=daemon)\n",
+			res.PreviousCore, res.ActiveCore, res.Switched, res.ReplayedMode, len(res.ReplayedGroups), res.DurationMs)
+		return nil
+	}
+	if !errors.Is(err, server.ErrLocalControlUnavailable) {
+		return err
+	}
+
+	// If any runtime process is alive without a reachable control socket, refuse
+	// to spawn unsupervised child processes or corrupt live supervision state.
+	if alive := liveRuntimePIDs(dataDir); len(alive) > 0 {
+		return fmt.Errorf("refusing unsupervised switch-core: active process(es) %s running without reachable local control socket; stop or restart msf service first", strings.Join(alive, ", "))
+	}
+
 	app, err := server.New(serverOptions(dataDir))
 	if err != nil {
 		return err
 	}
 	defer app.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	autoInstall := false
-	res, err := app.SwitchProxyCore(ctx, server.SwitchProxyCoreRequest{Target: target, AutoInstall: &autoInstall})
+	req.OfflineOnly = true
+	res, err = app.SwitchProxyCore(ctx, req)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("switched: %s -> %s (switched=%t mode=%s groups=%d duration=%dms)\n",
-		res.PreviousCore, res.ActiveCore, res.Switched, res.ReplayedMode, len(res.ReplayedGroups), res.DurationMs)
+	fmt.Printf("switched: %s -> %s (switched=%t offline=true duration=%dms)\n",
+		res.PreviousCore, res.ActiveCore, res.Switched, res.DurationMs)
 	return nil
 }
 

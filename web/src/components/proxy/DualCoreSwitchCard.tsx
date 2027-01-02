@@ -54,17 +54,19 @@ export function DualCoreSwitchCard({ compact = false, onSwitched }: { compact?: 
   const [error, setError] = useState("");
   const [showCompat, setShowCompat] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<CoreName> => {
     try {
       const payload = await api<any>("/api/v1/proxy/core");
       const data = apiData<ProxyCoreState>(payload, { active_core: "mihomo" });
       setState(data);
+      return data.active_core === "singbox" ? "singbox" : "mihomo";
     } catch (err) {
       setError(err instanceof Error ? err.message : "无法读取双核心状态");
+      return state?.active_core === "singbox" ? "singbox" : "mihomo";
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [state?.active_core]);
 
   useEffect(() => {
     void load();
@@ -98,9 +100,11 @@ export function DualCoreSwitchCard({ compact = false, onSwitched }: { compact?: 
       onSwitched?.(target);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "切换失败，已保持原核心运行");
+      const message = err instanceof Error ? err.message : "切换失败，已保持原核心运行";
       setPhaseText("");
-      window.dispatchEvent(new CustomEvent("msf:proxy-core-changed", { detail: { active_core: activeCore } }));
+      const latestCore = await load();
+      setError(message);
+      window.dispatchEvent(new CustomEvent("msf:proxy-core-changed", { detail: { active_core: latestCore } }));
     } finally {
       setSwitchingTo(null);
     }

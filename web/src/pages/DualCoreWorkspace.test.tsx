@@ -48,4 +48,9 @@ describe("WP-21 Unified Dual-Core Web Workspace", () => {
     expect(wsSrc).toContain("msf:proxy-core-switching");
     expect(wsSrc).toContain("msf:proxy-core-changed");
   });
+
+  it("refetches authoritative backend core state on switch failure instead of broadcasting stale activeCore", () => {
+    const cardSrc = readFileSync(new URL("../components/proxy/DualCoreSwitchCard.tsx", import.meta.url), "utf8");
+    expect(cardSrc).toContain("const latestCore = await load()");
+  });
 });

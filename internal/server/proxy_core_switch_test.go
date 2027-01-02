@@ -363,3 +363,106 @@ func TestMihomoConfigMutationAutoRecompilesActiveSingBox(t *testing.T) {
 		t.Fatalf("compiled sing-box runtime config missing NewNode:\n%s", compiled)
 	}
 }
+
+func TestDualCoreStatusStopAndDBPersistenceRollback(t *testing.T) {
+	a := newTestApp(t)
+	cfg := SetupConfig{
+		SelectedInterface: "eth0",
+		EnableIPv6:        true,
+		LinuxProxyMode:    "nft",
+		ProxyCore:         "mihomo",
+		MosDNSEnabled:     true,
+	}
+	cfg.defaults()
+	if _, err := a.insertSetupSnapshot(cfg, true); err != nil {
+		t.Fatal(err)
+	}
+	a.SetConfiguredRuntimeDesired(cfg)
+	a.persistNetworkRuntimeDesired(runtimeStateEnabled)
+
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/configs":
+			_ = json.NewEncoder(w).Encode(map[string]any{"mode": "rule"})
+		case "/proxies":
+			_ = json.NewEncoder(w).Encode(map[string]any{"proxies": map[string]any{}})
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer ctrlSrv.Close()
+	a.setSetting("mihomo_controller_endpoint", ctrlSrv.URL)
+
+	mihomoBin := filepath.Join(a.DataDir, "data/binaries/mihomo/mihomo")
+	singboxBin := filepath.Join(a.DataDir, "data/binaries/singbox/sing-box")
+	writeFakeCoreBinary(t, mihomoBin, `if [ "$1" = "-t" ] || [ "$3" = "-t" ]; then exit 0; fi; trap 'exit 0' TERM; while true; do sleep 1; done`)
+	writeFakeCoreBinary(t, singboxBin, `if [ "$1" = "check" ]; then exit 0; fi; trap 'exit 0' TERM; while true; do sleep 1; done`)
+	if err := a.writeTextFileDirect(mihomoActiveConfigRelPath, a.renderMihomoYAML(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	a.Services.startupProbe = func(_, _ string) *startupProbe { return nil }
+	if _, err := a.Services.Start(context.Background(), "mihomo"); err != nil {
+		t.Fatalf("start fake mihomo: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = a.Services.Stop(context.Background(), "mihomo")
+		_, _ = a.Services.Stop(context.Background(), "singbox")
+	})
+
+	// 1. Audit 05: Trigger DB persistence failure on proxy_core update -> must compensate & roll back to mihomo.
+	if _, err := a.DB.Exec(`CREATE TRIGGER audit05_fail BEFORE UPDATE OF proxy_core ON system_setups BEGIN SELECT RAISE(ABORT,'synthetic db failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	autoInstall := false
+	_, err := a.SwitchProxyCore(context.Background(), SwitchProxyCoreRequest{Target: "singbox", AutoInstall: &autoInstall})
+	if err == nil || !strings.Contains(err.Error(), "synthetic db failure") || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("expected compensating rollback on DB failure, got: %v", err)
+	}
+	if a.activeProxyCore() != "mihomo" || !a.Services.Status("mihomo").Running || a.Services.Status("singbox").Running {
+		t.Fatalf("DB failure did not roll back cleanly: db=%s mihomo=%v singbox=%v", a.activeProxyCore(), a.Services.Status("mihomo").Running, a.Services.Status("singbox").Running)
+	}
+	if _, err := a.DB.Exec(`DROP TRIGGER audit05_fail`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Audit 04: Switch cleanly to singbox and verify /api/v1/proxy/core reports running=true, installed=true, supported=true.
+	if _, err := a.SwitchProxyCore(context.Background(), SwitchProxyCoreRequest{Target: "singbox", AutoInstall: &autoInstall}); err != nil {
+		t.Fatalf("SwitchProxyCore(singbox): %v", err)
+	}
+	rec := httptest.NewRecorder()
+	a.handleProxyCoreStatus(rec, httptest.NewRequest(http.MethodGet, "/api/v1/proxy/core", nil))
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	sbRow := toMap(toMap(toMap(payload["data"])["cores"])["singbox"])
+	if sbRow["running"] != true || sbRow["installed"] != true || sbRow["supported"] != true {
+		t.Fatalf("Audit 04: singbox status mismatch: %+v", sbRow)
+	}
+
+	// 3. Audit 06: Local control socket delegates switch-core back to mihomo under the same ServiceManager.
+	ctrlRes, err := RequestLocalProxyCoreSwitch(context.Background(), a.DataDir, SwitchProxyCoreRequest{Target: "mihomo", AutoInstall: &autoInstall})
+	if err != nil {
+		t.Fatalf("RequestLocalProxyCoreSwitch(mihomo): %v", err)
+	}
+	if ctrlRes.ActiveCore != "mihomo" || !a.Services.Status("mihomo").Running || a.Services.Status("singbox").Running {
+		t.Fatalf("local control switch mismatch: res=%+v mihomo=%v singbox=%v", ctrlRes, a.Services.Status("mihomo").Running, a.Services.Status("singbox").Running)
+	}
+	a.Services.mu.Lock()
+	ownsMihomo := a.Services.procs["mihomo"] != nil
+	a.Services.mu.Unlock()
+	if !ownsMihomo {
+		t.Fatal("Audit 06: local control delegated switch must leave child owned by supervisor ServiceManager")
+	}
+
+	// Switch back to singbox, then verify Audit 03: performNetworkRuntimeAction("stop") stops singbox and clears desired.
+	if _, err := a.SwitchProxyCore(context.Background(), SwitchProxyCoreRequest{Target: "singbox", AutoInstall: &autoInstall}); err != nil {
+		t.Fatalf("SwitchProxyCore(singbox): %v", err)
+	}
+	if err := a.performNetworkRuntimeAction(context.Background(), "stop"); err != nil {
+		t.Fatalf("performNetworkRuntimeAction(stop): %v", err)
+	}
+	if a.Services.Status("singbox").Running || a.setting(serviceDesiredKey("singbox"), "") == "true" {
+		t.Fatalf("Audit 03: stop left singbox active: running=%v desired=%q", a.Services.Status("singbox").Running, a.setting(serviceDesiredKey("singbox"), ""))
+	}
+}

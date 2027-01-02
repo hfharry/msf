@@ -173,6 +173,9 @@ func (sm *ServiceManager) startWithServiceLock(ctx context.Context, name string)
 	if shuttingDown {
 		return sm.Status(name), errors.New("service manager is shutting down")
 	}
+	if sm.app != nil {
+		_ = sm.app.StartLocalControlSocket()
+	}
 	spec, err := sm.spec(name)
 	if err != nil {
 		return sm.Status(name), err

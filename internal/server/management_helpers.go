@@ -18,9 +18,17 @@ func managedServiceNames() []string {
 	return []string{"mosdns", "mihomo"}
 }
 
+func allManagedServiceNames() []string {
+	return []string{"mosdns", "mihomo", "singbox"}
+}
+
+func (a *App) activeRuntimeServiceNames() []string {
+	return []string{"mosdns", a.activeProxyCoreOrDefault()}
+}
+
 func supportedServiceName(name string) bool {
 	name = normalizeServiceName(name)
-	return name == "mosdns" || name == "mihomo"
+	return name == "mosdns" || name == "mihomo" || name == "singbox"
 }
 
 func serviceState(status string) string {
@@ -58,6 +66,15 @@ func (a *App) enhancedServiceStatus(name string) map[string]any {
 	st := a.Services.Status(name)
 	desired := a.setting(serviceDesiredKey(name), "false") == "true"
 	state := serviceState(st.Status)
+	activeCore := a.activeProxyCoreOrDefault()
+	role := "primary"
+	if name == "mihomo" || name == "singbox" {
+		if name == activeCore {
+			role = "active"
+		} else {
+			role = "standby"
+		}
+	}
 	item := map[string]any{
 		"name":              name,
 		"display_name":      firstNonEmpty(st.DisplayName, displayServiceName(name)),
@@ -69,6 +86,7 @@ func (a *App) enhancedServiceStatus(name string) map[string]any {
 		"running":           st.Running,
 		"installed":         st.Installed,
 		"supported":         true,
+		"role":              role,
 		"enabled":           desired,
 		"desired_enabled":   desired,
 		"auto_start":        desired,
@@ -98,8 +116,9 @@ func (a *App) enhancedServiceStatus(name string) map[string]any {
 }
 
 func (a *App) enhancedServiceList() []map[string]any {
-	items := make([]map[string]any, 0, len(managedServiceNames()))
-	for _, name := range managedServiceNames() {
+	names := a.activeRuntimeServiceNames()
+	items := make([]map[string]any, 0, len(names))
+	for _, name := range names {
 		items = append(items, a.enhancedServiceStatus(name))
 	}
 	return items

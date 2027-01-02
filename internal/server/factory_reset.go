@@ -307,7 +307,7 @@ func (a *App) captureFactoryResetRuntime() factoryResetRuntimeSnapshot {
 		ServiceRunning: map[string]bool{},
 		ServiceDesired: map[string]bool{},
 	}
-	for _, name := range managedServiceNames() {
+	for _, name := range allManagedServiceNames() {
 		snapshot.ServiceRunning[name] = a.Services.Status(name).Running
 		snapshot.ServiceDesired[name] = a.setting(serviceDesiredKey(name), "false") == "true"
 	}
@@ -325,7 +325,7 @@ func (a *App) restoreFactoryResetRuntime(snapshot factoryResetRuntimeSnapshot) e
 	defer cancel()
 
 	var restoreErrors []error
-	for _, name := range managedServiceNames() {
+	for _, name := range allManagedServiceNames() {
 		if snapshot.ServiceRunning[name] && !a.Services.Status(name).Running {
 			if _, err := a.Services.Start(ctx, name); err != nil {
 				restoreErrors = append(restoreErrors, fmt.Errorf("restart %s: %w", name, err))
