@@ -322,7 +322,7 @@ func configWriteResult(rel string, historyID int64) map[string]any {
 func (a *App) logPaths(service string) []string {
 	service = normalizeServiceName(service)
 	if service == "proxy" {
-		service = "mihomo"
+		service = a.activeProxyCoreOrDefault()
 	}
 	if service == "msf" || service == "app" {
 		names := []string{"msf.log", "app.log"}

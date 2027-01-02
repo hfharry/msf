@@ -400,6 +400,11 @@ func (a *App) flushMosDNSFakeIPCaches() error {
 	return firstErr
 }
 
+// ActiveProxyCoreName returns the normalized active proxy core ("mihomo" or "singbox").
+func (a *App) ActiveProxyCoreName() string {
+	return a.activeProxyCoreOrDefault()
+}
+
 // singboxRuntimeConfigPathHelper ensures caller files stay clean when referencing config paths.
 func (a *App) activeProxyCoreConfigPath() string {
 	if a.activeProxyCore() == "singbox" {

@@ -39,6 +39,7 @@ type SetupConfig struct {
 	LinuxProxyMode           string `json:"linux_proxy_mode"`
 	NFTProxyPolicy           string `json:"nft_proxy_policy"`
 	ProxyCore                string `json:"proxyCore"`
+	PreinstallDualCore       *bool  `json:"preinstall_dual_core,omitempty"`
 	MosDNSEnabled            bool   `json:"mosdnsEnabled"`
 	SubscriptionURLs         string `json:"subscription_urls"`
 	MihomoProxies            string `json:"mihomo_proxies"`

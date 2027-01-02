@@ -1,71 +1,634 @@
 package server
 
-import "net/http"
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
 
 func (a *App) registerSingBoxRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/v1/singbox/status", a.handleSingBoxUnavailable)
-	mux.HandleFunc("POST /api/v1/singbox/start", a.handleSingBoxUnavailable)
-	mux.HandleFunc("POST /api/v1/singbox/stop", a.handleSingBoxUnavailable)
-	mux.HandleFunc("POST /api/v1/singbox/restart", a.handleSingBoxUnavailable)
-	mux.HandleFunc("POST /api/v1/singbox/install", a.handleSingBoxUnavailable)
-	mux.HandleFunc("GET /api/v1/singbox/versions", a.handleSingBoxVersions)
-	mux.HandleFunc("POST /api/v1/singbox/version", a.handleSingBoxUnavailable)
-	mux.HandleFunc("GET /api/v1/singbox/configs", a.handleSingBoxConfigs)
-	mux.HandleFunc("GET /api/v1/singbox/config", a.handleSingBoxConfig)
-	mux.HandleFunc("POST /api/v1/singbox/config", a.handleSingBoxConfigSwitch)
-	mux.HandleFunc("PUT /api/v1/singbox/config/{path...}", a.handleSingBoxUnavailable)
-	mux.HandleFunc("POST /api/v1/singbox/config/{id}/rollback", a.handleSingBoxConfigRollback)
-	mux.HandleFunc("POST /api/v1/singbox/validate", a.handleSingBoxValidate)
+	// Unified dual-core endpoints.
+	mux.HandleFunc("GET /api/v1/proxy/core", a.handleProxyCoreStatus)
+	mux.HandleFunc("POST /api/v1/proxy/core/switch", a.handleProxyCoreSwitch)
 
-	mux.HandleFunc("GET /api/v1/sing-box/status", a.handleSingBoxUnavailable)
-	mux.HandleFunc("POST /api/v1/sing-box/start", a.handleSingBoxUnavailable)
-	mux.HandleFunc("POST /api/v1/sing-box/stop", a.handleSingBoxUnavailable)
-	mux.HandleFunc("POST /api/v1/sing-box/restart", a.handleSingBoxUnavailable)
-	mux.HandleFunc("POST /api/v1/sing-box/install", a.handleSingBoxUnavailable)
-	mux.HandleFunc("GET /api/v1/sing-box/versions", a.handleSingBoxVersions)
-	mux.HandleFunc("POST /api/v1/sing-box/version", a.handleSingBoxUnavailable)
-	mux.HandleFunc("GET /api/v1/sing-box/configs", a.handleSingBoxConfigs)
-	mux.HandleFunc("GET /api/v1/sing-box/config", a.handleSingBoxConfig)
-	mux.HandleFunc("POST /api/v1/sing-box/config", a.handleSingBoxConfigSwitch)
-	mux.HandleFunc("PUT /api/v1/sing-box/config/{path...}", a.handleSingBoxUnavailable)
-	mux.HandleFunc("POST /api/v1/sing-box/config/{id}/rollback", a.handleSingBoxConfigRollback)
-	mux.HandleFunc("POST /api/v1/sing-box/validate", a.handleSingBoxValidate)
+	// Real Sing-Box (reF1nd) lifecycle, config, custom JSON, history & validation APIs.
+	for _, prefix := range []string{"/api/v1/singbox", "/api/v1/sing-box"} {
+		mux.HandleFunc("GET "+prefix+"/status", a.handleSingBoxStatus)
+		mux.HandleFunc("POST "+prefix+"/start", a.handleSingBoxStart)
+		mux.HandleFunc("POST "+prefix+"/stop", a.handleSingBoxStop)
+		mux.HandleFunc("POST "+prefix+"/restart", a.handleSingBoxRestart)
+		mux.HandleFunc("POST "+prefix+"/install", a.handleSingBoxInstall)
+		mux.HandleFunc("GET "+prefix+"/versions", a.handleSingBoxVersions)
+		mux.HandleFunc("POST "+prefix+"/version", a.handleSingBoxVersionSwitch)
+		mux.HandleFunc("POST "+prefix+"/compile-preview", a.handleSingBoxCompilePreview)
+		mux.HandleFunc("GET "+prefix+"/configs", a.handleSingBoxConfigs)
+		mux.HandleFunc("GET "+prefix+"/config", a.handleSingBoxConfig)
+		mux.HandleFunc("PUT "+prefix+"/config", a.handleSingBoxConfigSave)
+		mux.HandleFunc("POST "+prefix+"/config", a.handleSingBoxConfigSwitch)
+		mux.HandleFunc("GET "+prefix+"/config/mode", a.handleSingBoxConfigMode)
+		mux.HandleFunc("POST "+prefix+"/config/restore-default", a.handleSingBoxConfigRestoreDefault)
+		mux.HandleFunc("GET "+prefix+"/user-configs", a.handleSingBoxUserConfigs)
+		mux.HandleFunc("POST "+prefix+"/user-configs", a.handleSingBoxUserConfigSave)
+		mux.HandleFunc("POST "+prefix+"/user-configs/apply", a.handleSingBoxUserConfigApply)
+		mux.HandleFunc("DELETE "+prefix+"/user-configs/{name}", a.handleSingBoxUserConfigDelete)
+		mux.HandleFunc("PUT "+prefix+"/config/{path...}", a.handleSingBoxConfigPathSave)
+		mux.HandleFunc("POST "+prefix+"/config/{id}/rollback", a.handleSingBoxConfigRollback)
+		mux.HandleFunc("POST "+prefix+"/validate", a.handleSingBoxValidate)
+		mux.HandleFunc("GET "+prefix+"/logs", a.handleSingBoxLogs)
+	}
 }
 
-func (a *App) handleSingBoxUnavailable(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleProxyCoreStatus(w http.ResponseWriter, r *http.Request) {
+	active := a.activeProxyCoreOrDefault()
+	mihomoSt := a.enhancedServiceStatus("mihomo")
+	singboxSt := a.enhancedServiceStatus("singbox")
+	singboxSt["config_mode"] = a.singboxConfigMode()
+	mihomoSt["config_mode"] = a.mihomoConfigMode()
+	report := a.loadSingBoxCompileReport()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data": map[string]any{
-			"name":         "singbox",
-			"display_name": "Sing-Box",
-			"installed":    false,
-			"running":      false,
-			"status":       "disabled",
-			"message":      "sing-box is not implemented in msf x86 first version",
+			"active_core":     active,
+			"runtime_desired": a.networkRuntimeDesired(),
+			"cores": map[string]any{
+				"mihomo":  mihomoSt,
+				"singbox": singboxSt,
+			},
+			"compile_report": report,
 		},
 	})
 }
 
+func (a *App) handleProxyCoreSwitch(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	var req SwitchProxyCoreRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	res, err := a.SwitchProxyCore(r.Context(), req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if strings.Contains(err.Error(), "unsupported target") || strings.Contains(err.Error(), "preflight check failed") {
+			status = http.StatusBadRequest
+		}
+		writeError(w, status, "switch_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": res})
+}
+
+func (a *App) handleSingBoxStatus(w http.ResponseWriter, r *http.Request) {
+	st := a.enhancedServiceStatus("singbox")
+	st["config_mode"] = a.singboxConfigMode()
+	st["active_core"] = a.activeProxyCoreOrDefault() == "singbox"
+	st["compile_report"] = a.loadSingBoxCompileReport()
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": st})
+}
+
+func (a *App) handleSingBoxStart(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	st, err := a.Services.Start(r.Context(), "singbox")
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error(), "data": a.enhancedServiceStatus("singbox"), "raw": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": a.enhancedServiceStatus("singbox"), "raw": st})
+}
+
+func (a *App) handleSingBoxStop(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	st, err := a.Services.Stop(r.Context(), "singbox")
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error(), "data": a.enhancedServiceStatus("singbox"), "raw": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": a.enhancedServiceStatus("singbox"), "raw": st})
+}
+
+func (a *App) handleSingBoxRestart(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	st, err := a.Services.Restart(r.Context(), "singbox")
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error(), "data": a.enhancedServiceStatus("singbox"), "raw": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": a.enhancedServiceStatus("singbox"), "raw": st})
+}
+
+func (a *App) handleSingBoxInstall(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	if err := a.installComponent("singbox", nil); err != nil {
+		writeError(w, http.StatusBadGateway, "install_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": a.enhancedServiceStatus("singbox")})
+}
+
 func (a *App) handleSingBoxVersions(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": []any{}})
+	current := a.singboxVersion()
+	items := []map[string]any{}
+	if current != "" {
+		items = append(items, map[string]any{"version": current, "current": true, "stream": "reF1nd-stable"})
+	}
+	if rel, err := a.componentRemoteInfo("singbox"); err == nil && rel.TagName != "" {
+		items = append(items, map[string]any{"version": rel.TagName, "latest": true, "current": rel.TagName == current, "stream": "reF1nd-stable"})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": items, "current": current})
+}
+
+func (a *App) handleSingBoxVersionSwitch(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	if err := a.installComponent("singbox", nil); err != nil {
+		writeError(w, http.StatusBadGateway, "install_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": a.enhancedServiceStatus("singbox")})
+}
+
+func (a *App) handleSingBoxCompilePreview(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SourceMihomoYAML string `json:"source_mihomo_yaml"`
+	}
+	_ = decodeJSON(r, &req)
+	cfg, ok := a.latestSetupConfig()
+	if !ok {
+		cfg = SetupConfig{SelectedInterface: "eth0", EnableIPv6: true, LinuxProxyMode: "nft", ProxyCore: "singbox", MosDNSEnabled: true}
+	}
+	cfg.defaults()
+	res, err := a.CompileMihomoToSingBox(r.Context(), cfg, SingBoxCompileOptions{
+		WriteFiles:       false,
+		SourceMihomoYAML: req.SourceMihomoYAML,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "compile_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"data": map[string]any{
+			"content": string(res.JSON),
+			"report":  res.Report,
+		},
+	})
 }
 
 func (a *App) handleSingBoxConfigs(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": []any{}})
+	rows, err := a.DB.Query(`select id,file_path,changed_by,change_note,created_at from config_histories where file_path like 'configs/singbox/%' order by id desc limit 50`)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": []any{}})
+		return
+	}
+	defer rows.Close()
+	items := []map[string]any{}
+	for rows.Next() {
+		var id int64
+		var fp, by, note, created string
+		if rows.Scan(&id, &fp, &by, &note, &created) == nil {
+			items = append(items, map[string]any{"id": id, "file_path": fp, "changed_by": by, "change_note": note, "created_at": created})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": items})
 }
 
 func (a *App) handleSingBoxConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "content": "", "data": map[string]any{"content": ""}})
+	path := singboxActiveConfigRelPath
+	if a.singboxConfigMode() == "custom" {
+		if applied := strings.TrimSpace(a.setting(singboxAppliedUserConfigKey, "")); applied != "" {
+			path = applied
+		}
+	}
+	content, err := a.readTextFile(path)
+	if err != nil {
+		content = ""
+	}
+	runtimeContent, _ := a.readTextFile("configs/singbox/config.runtime.json")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"content": content,
+		"data": map[string]any{
+			"path":            path,
+			"content":         content,
+			"runtime_content": runtimeContent,
+			"mode":            a.singboxConfigModePayload(),
+			"compile_report":  a.loadSingBoxCompileReport(),
+		},
+	})
+}
+
+func (a *App) handleSingBoxConfigSave(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	var req struct {
+		Content string `json:"content"`
+		Restart bool   `json:"restart"`
+		Path    string `json:"path"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	a.saveSingBoxConfigCommon(w, r, req.Path, req.Content, req.Restart)
+}
+
+func (a *App) handleSingBoxConfigPathSave(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "read_failed", err.Error())
+		return
+	}
+	a.saveSingBoxConfigCommon(w, r, r.PathValue("path"), string(body), false)
+}
+
+func (a *App) saveSingBoxConfigCommon(w http.ResponseWriter, r *http.Request, targetPath, content string, restart bool) {
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	rel := strings.TrimSpace(targetPath)
+	if rel == "" {
+		rel = singboxActiveConfigRelPath
+		if a.singboxConfigMode() == "custom" {
+			if applied := strings.TrimSpace(a.setting(singboxAppliedUserConfigKey, "")); applied != "" {
+				rel = applied
+			}
+		}
+	}
+	if !strings.HasPrefix(rel, "configs/singbox/") {
+		rel = filepath.ToSlash(filepath.Join("configs/singbox", rel))
+	}
+	if err := a.writeTextFileDirect(rel, content); err != nil {
+		writeError(w, http.StatusInternalServerError, "write_failed", err.Error())
+		return
+	}
+	a.recordConfigHistory(rel, content, currentUsername(r), "sing-box config save")
+	if err := a.prepareSingBoxRuntimeConfig(); err != nil {
+		writeError(w, http.StatusBadRequest, "prepare_failed", err.Error())
+		return
+	}
+	if restart && a.Services.Status("singbox").Installed && a.activeProxyCore() == "singbox" {
+		if _, err := a.Services.Restart(r.Context(), "singbox"); err != nil {
+			writeError(w, http.StatusInternalServerError, "restart_failed", err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"path": rel, "saved": true}})
 }
 
 func (a *App) handleSingBoxConfigSwitch(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"config": "disabled", "status": "disabled"}})
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	var req struct {
+		Path    string `json:"path"`
+		Config  string `json:"config"`
+		Restart bool   `json:"restart"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	target := firstNonEmpty(req.Path, req.Config)
+	if target == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "path is required")
+		return
+	}
+	a.applySingBoxUserConfigAndRespond(w, r, target, req.Restart)
+}
+
+func (a *App) handleSingBoxConfigMode(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": a.singboxConfigModePayload()})
+}
+
+func (a *App) handleSingBoxConfigRestoreDefault(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	a.setSingBoxConfigMode("generated")
+	a.setSetting(singboxAppliedUserConfigKey, "")
+	if err := a.prepareSingBoxRuntimeConfig(); err != nil {
+		writeError(w, http.StatusInternalServerError, "compile_failed", err.Error())
+		return
+	}
+	restarted := false
+	if !strings.EqualFold(r.URL.Query().Get("restart"), "false") && a.activeProxyCore() == "singbox" && a.Services.Status("singbox").Running {
+		if _, err := a.Services.Restart(r.Context(), "singbox"); err != nil {
+			writeError(w, http.StatusInternalServerError, "restart_failed", err.Error())
+			return
+		}
+		restarted = true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"data": map[string]any{
+			"mode":      a.singboxConfigModePayload(),
+			"restarted": restarted,
+		},
+	})
+}
+
+func (a *App) handleSingBoxUserConfigs(w http.ResponseWriter, r *http.Request) {
+	dir := filepath.Join(a.DataDir, singboxUserConfigsRelDir)
+	entries, err := os.ReadDir(dir)
+	items := []map[string]any{}
+	if err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+				continue
+			}
+			rel := filepath.ToSlash(filepath.Join(singboxUserConfigsRelDir, e.Name()))
+			info, _ := e.Info()
+			size := int64(0)
+			if info != nil {
+				size = info.Size()
+			}
+			items = append(items, map[string]any{
+				"name":   e.Name(),
+				"path":   rel,
+				"size":   size,
+				"active": a.setting(singboxAppliedUserConfigKey, "") == rel && a.singboxConfigMode() == "custom",
+			})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return sbStr(items[i]["name"]) < sbStr(items[j]["name"]) })
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"data": map[string]any{
+			"items":       items,
+			"active_path": a.setting(singboxAppliedUserConfigKey, ""),
+			"mode":        a.singboxConfigModePayload(),
+		},
+	})
+}
+
+func (a *App) handleSingBoxUserConfigSave(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	var req struct {
+		Name      string `json:"name"`
+		Content   string `json:"content"`
+		Overwrite bool   `json:"overwrite"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	name := filepath.Base(strings.TrimSpace(req.Name))
+	if name == "" || name == "." || name == ".." {
+		writeError(w, http.StatusBadRequest, "bad_request", "valid filename required")
+		return
+	}
+	if !strings.HasSuffix(strings.ToLower(name), ".json") {
+		name += ".json"
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(req.Content), &parsed); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	rel := filepath.ToSlash(filepath.Join(singboxUserConfigsRelDir, name))
+	full := filepath.Join(a.DataDir, rel)
+	if !req.Overwrite {
+		if _, err := os.Stat(full); err == nil {
+			writeError(w, http.StatusConflict, "config_exists", "file already exists")
+			return
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, "mkdir_failed", err.Error())
+		return
+	}
+	if err := a.writeTextFileDirect(rel, req.Content); err != nil {
+		writeError(w, http.StatusInternalServerError, "write_failed", err.Error())
+		return
+	}
+	a.recordConfigHistory(rel, req.Content, currentUsername(r), "sing-box user config save")
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"name": name, "path": rel}})
+}
+
+func (a *App) handleSingBoxUserConfigApply(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	var req struct {
+		Path    string `json:"path"`
+		Name    string `json:"name"`
+		Restart bool   `json:"restart"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	target := strings.TrimSpace(req.Path)
+	if target == "" && strings.TrimSpace(req.Name) != "" {
+		target = filepath.ToSlash(filepath.Join(singboxUserConfigsRelDir, filepath.Base(strings.TrimSpace(req.Name))))
+	}
+	a.applySingBoxUserConfigAndRespond(w, r, target, req.Restart)
+}
+
+func (a *App) applySingBoxUserConfigAndRespond(w http.ResponseWriter, r *http.Request, rel string, restart bool) {
+	rel = filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+	if !strings.HasPrefix(rel, singboxUserConfigsRelDir+"/") {
+		writeError(w, http.StatusBadRequest, "bad_request", "path must be under "+singboxUserConfigsRelDir)
+		return
+	}
+	if _, err := os.Stat(filepath.Join(a.DataDir, rel)); err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "user config not found")
+		return
+	}
+	prevMode := a.singboxConfigMode()
+	prevApplied := a.setting(singboxAppliedUserConfigKey, "")
+	a.setSingBoxConfigMode("custom")
+	a.setSetting(singboxAppliedUserConfigKey, rel)
+	if err := a.prepareSingBoxRuntimeConfig(); err != nil {
+		a.setSingBoxConfigMode(prevMode)
+		a.setSetting(singboxAppliedUserConfigKey, prevApplied)
+		writeError(w, http.StatusBadRequest, "apply_failed", err.Error())
+		return
+	}
+	restarted := false
+	if restart && a.activeProxyCore() == "singbox" && a.Services.Status("singbox").Running {
+		if _, err := a.Services.Restart(r.Context(), "singbox"); err != nil {
+			a.setSingBoxConfigMode(prevMode)
+			a.setSetting(singboxAppliedUserConfigKey, prevApplied)
+			_ = a.prepareSingBoxRuntimeConfig()
+			writeError(w, http.StatusInternalServerError, "restart_failed", err.Error())
+			return
+		}
+		restarted = true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"data": map[string]any{
+			"mode":      a.singboxConfigModePayload(),
+			"restarted": restarted,
+		},
+	})
+}
+
+func (a *App) handleSingBoxUserConfigDelete(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	name := filepath.Base(strings.TrimSpace(r.PathValue("name")))
+	rel := filepath.ToSlash(filepath.Join(singboxUserConfigsRelDir, name))
+	if a.singboxConfigMode() == "custom" && a.setting(singboxAppliedUserConfigKey, "") == rel {
+		writeError(w, http.StatusConflict, "in_use", "cannot delete active custom config")
+		return
+	}
+	if err := os.Remove(filepath.Join(a.DataDir, rel)); err != nil && !os.IsNotExist(err) {
+		writeError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "deleted": rel})
 }
 
 func (a *App) handleSingBoxConfigRollback(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"id": r.PathValue("id"), "status": "disabled"}})
+	if !a.requireAdmin(r) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin required")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid history id")
+		return
+	}
+	var fp, content string
+	if err := a.DB.QueryRow(`select file_path,content from config_histories where id=? and file_path like 'configs/singbox/%'`, id).Scan(&fp, &content); err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "history entry not found")
+		return
+	}
+	if err := a.writeTextFileDirect(fp, content); err != nil {
+		writeError(w, http.StatusInternalServerError, "write_failed", err.Error())
+		return
+	}
+	_ = a.prepareSingBoxRuntimeConfig()
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"id": id, "file_path": fp}})
 }
 
 func (a *App) handleSingBoxValidate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Content string `json:"content"`
+	}
+	_ = decodeJSON(r, &req)
+	if strings.TrimSpace(req.Content) != "" {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(req.Content), &parsed); err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"success": true, "valid": false, "error": err.Error()})
+			return
+		}
+		if a.Services.Status("singbox").Installed {
+			tmpDir, err := os.MkdirTemp("", "msf-sb-check-*")
+			if err == nil {
+				defer os.RemoveAll(tmpDir)
+				tmpCfg := filepath.Join(tmpDir, "config.json")
+				if os.WriteFile(tmpCfg, []byte(req.Content), 0o600) == nil {
+					spec, specErr := a.Services.spec("singbox")
+					if specErr == nil {
+						out, cmdErr := combinedOutputWithTimeout(r.Context(), 10*time.Second, spec.Binary, "check", "-D", spec.Dir, "-c", tmpCfg)
+						if cmdErr != nil {
+							writeJSON(w, http.StatusOK, map[string]any{"success": true, "valid": false, "error": strings.TrimSpace(string(out))})
+							return
+						}
+					}
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "valid": true})
+		return
+	}
+	if err := a.validateSingBoxRuntimeConfig(context.WithoutCancel(r.Context())); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "valid": false, "error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "valid": true})
+}
+
+func (a *App) handleSingBoxLogs(w http.ResponseWriter, r *http.Request) {
+	lines := 200
+	if raw := strings.TrimSpace(r.URL.Query().Get("lines")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 2000 {
+			lines = n
+		}
+	}
+	var out []string
+	for _, rel := range []string{"logs/singbox.out.log", "logs/singbox.err.log"} {
+		full := filepath.Join(a.DataDir, rel)
+		if tail, err := tailFile(full, lines); err == nil {
+			out = append(out, tail...)
+		}
+	}
+	if len(out) > lines {
+		out = out[len(out)-lines:]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"lines": out, "content": strings.Join(out, "\n")}})
+}
+
+func (a *App) singboxVersion() string {
+	bin := a.currentSingBoxBinaryPath()
+	if bin == "" {
+		return ""
+	}
+	if _, err := os.Stat(bin); err != nil {
+		return ""
+	}
+	out, err := combinedOutputWithTimeout(context.Background(), 3*time.Second, bin, "version")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(strings.ToLower(line), "sing-box version ") {
+			return strings.TrimSpace(line[len("sing-box version "):])
+		}
+		if line != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+func (a *App) recordConfigHistory(rel, content, changedBy, note string) {
+	if a == nil || a.DB == nil {
+		return
+	}
+	_, _ = a.DB.Exec(`insert into config_histories(file_path,content,changed_by,change_note,created_at) values(?,?,?,?,?)`, rel, content, changedBy, note, nowString())
 }

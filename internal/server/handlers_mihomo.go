@@ -163,9 +163,16 @@ func (a *App) handleMihomoVersionSwitch(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *App) handleMihomoLogs(w http.ResponseWriter, r *http.Request) {
-	lines := filterLogLines(a.serviceLogLines("mihomo", queryInt(r, "lines", 500)), r)
+	core := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("core")))
+	if core == "sing-box" {
+		core = "singbox"
+	}
+	if core != "mihomo" && core != "singbox" {
+		core = a.activeProxyCoreOrDefault()
+	}
+	lines := filterLogLines(a.serviceLogLines(core, queryInt(r, "lines", 500)), r)
 	entries := structuredLogLines(lines)
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "lines": lines, "logs": entries, "data": entries, "content": strings.Join(lines, "\n")})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "active_core": core, "lines": lines, "logs": entries, "data": entries, "content": strings.Join(lines, "\n")})
 }
 
 func (a *App) handleMihomoInstall(w http.ResponseWriter, r *http.Request) {

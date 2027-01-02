@@ -1183,9 +1183,15 @@ func (a *App) setupMissingComponentsForConfig(cfg SetupConfig) []string {
 	if cfg.MosDNSEnabled && !a.setupComponentInstalled("mosdns") {
 		missing = append(missing, "mosdns")
 	}
-	if strings.EqualFold(cfg.ProxyCore, "mihomo") || cfg.ProxyCore == "" {
+	wantDual := cfg.PreinstallDualCore != nil && *cfg.PreinstallDualCore
+	if wantDual || strings.EqualFold(cfg.ProxyCore, "mihomo") || cfg.ProxyCore == "" {
 		if !a.setupComponentInstalled("mihomo") {
 			missing = append(missing, "mihomo")
+		}
+	}
+	if wantDual || strings.EqualFold(cfg.ProxyCore, "singbox") {
+		if !a.setupComponentInstalled("singbox") {
+			missing = append(missing, "singbox")
 		}
 	}
 	return missing
