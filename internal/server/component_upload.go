@@ -77,10 +77,10 @@ func (a *App) handleComponentUpdateUpload(w http.ResponseWriter, r *http.Request
 		on conflict(component) do update set current_version=excluded.current_version,latest_version=excluded.latest_version,has_update=excluded.has_update,download_url=excluded.download_url,download_digest='',verified_digest='',verified=false,verification_source=excluded.verification_source,status='running',progress=5,error_message='',last_check_time=excluded.last_check_time,updated_at=excluded.updated_at`,
 		component, a.componentCurrentVersion(component), version, true, downloadURL, "", "", false, componentVerificationSourceLocalUpload, "running", 5, "", now, now, now)
 
-	wasRunning := (component == "mosdns" || component == "mihomo") && a.Services.Status(component).Running
+	wasRunning := (component == "mosdns" || component == "mihomo" || component == "singbox") && a.Services.Status(component).Running
 	targetBin := a.componentTarget(component)
 	prevBin := ""
-	if (component == "mosdns" || component == "mihomo") && targetBin != "" && fileExists(targetBin) {
+	if (component == "mosdns" || component == "mihomo" || component == "singbox") && targetBin != "" && fileExists(targetBin) {
 		prevBin = targetBin + ".prev"
 		if err := copyFile(targetBin, prevBin, 0o755); err != nil {
 			prevBin = ""
@@ -283,14 +283,21 @@ func validateUploadedMachOBinary(path, goarch string) error {
 }
 
 func findUploadedBinary(root, component string) string {
+	candidates := []string{strings.ToLower(component)}
+	if normalizeComponent(component) == "singbox" {
+		candidates = []string{"sing-box", "singbox"}
+	}
 	var best string
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || best != "" {
 			return nil
 		}
 		name := strings.ToLower(d.Name())
-		if name == component || strings.HasPrefix(name, component+"-") || strings.Contains(name, component) {
-			best = path
+		for _, want := range candidates {
+			if name == want || strings.HasPrefix(name, want+"-") || strings.Contains(name, want) {
+				best = path
+				break
+			}
 		}
 		return nil
 	})

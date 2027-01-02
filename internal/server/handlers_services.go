@@ -153,10 +153,15 @@ func (a *App) handleServicesBatch(w http.ResponseWriter, r *http.Request, action
 }
 
 func normalizeServiceName(name string) string {
-	if name == "proxy" || name == "clash" {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "proxy", "clash":
 		return "mihomo"
+	case "sing-box", "singbox":
+		return "singbox"
+	default:
+		return name
 	}
-	return name
 }
 
 func (a *App) serviceLogLines(name string, n int) []string {

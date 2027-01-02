@@ -91,9 +91,7 @@ func (c *SetupConfig) defaults() {
 	if c.NFTProxyPolicy == "" {
 		c.NFTProxyPolicy = "direct_default"
 	}
-	if c.ProxyCore == "" || c.ProxyCore == "singbox" {
-		c.ProxyCore = "mihomo"
-	}
+	c.ProxyCore = normalizeProxyCore(c.ProxyCore)
 	c.MosDNSEnabled = true
 	if IsMacOSRuntime() {
 		// The macOS daemon owns DNS while TUN is active and restores the

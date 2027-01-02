@@ -93,6 +93,14 @@ func componentDownloadURLFor(component, goos, goarch, coreType string, amd64v3 b
 			return ""
 		}
 		return fmt.Sprintf("https://github.com/yyysuo/mosdns/releases/latest/download/mosdns-linux-%s.zip", arch)
+	case "singbox":
+		if goos != "linux" && goos != "darwin" {
+			return ""
+		}
+		if goarch != "amd64" && goarch != "arm64" {
+			return ""
+		}
+		return "https://github.com/reF1nd/sing-box-releases/releases/latest"
 	case "zashboard", "ui":
 		return "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"
 	default:
@@ -455,9 +463,11 @@ func validateMihomoAssetArch(assetName, goos, goarch string) error {
 }
 
 func (a *App) componentTarget(component string) string {
-	switch component {
+	switch normalizeComponent(component) {
 	case "mihomo":
 		return filepath.Join(a.DataDir, "data/binaries/mihomo/mihomo")
+	case "singbox":
+		return filepath.Join(a.DataDir, "data/binaries/singbox/sing-box")
 	case "mosdns":
 		return filepath.Join(a.DataDir, "data/binaries/mosdns/mosdns")
 	case "zashboard", "ui":
@@ -692,11 +702,13 @@ func (a *App) downloadHTTPClientFor(route githubRoute) *http.Client {
 }
 
 // runningMihomoDownloadProxyURL lets component downloads use the already
-// running Mihomo data plane when no explicit GitHub download proxy was saved.
-// This is safe for core replacement because the candidate is fully downloaded
-// and verified before the running core is stopped or replaced.
+// running proxy core data plane (Mihomo or Sing-Box) when no explicit GitHub
+// download proxy was saved.
 func (a *App) runningMihomoDownloadProxyURL() *url.URL {
-	if a == nil || a.Services == nil || !a.Services.Status("mihomo").Running {
+	if a == nil || a.Services == nil {
+		return nil
+	}
+	if !a.Services.Status("mihomo").Running && !a.Services.Status("singbox").Running {
 		return nil
 	}
 	proxy, err := a.mihomoExitProxyURL()

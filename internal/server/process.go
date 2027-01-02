@@ -107,7 +107,15 @@ func (sm *ServiceManager) cancelLaunchLocked(name string) {
 }
 
 func (sm *ServiceManager) List() []ServiceStatus {
-	return []ServiceStatus{sm.Status("mosdns"), sm.Status("mihomo")}
+	list := []ServiceStatus{sm.Status("mosdns")}
+	if core := sm.app.activeProxyCore(); core != "none" {
+		list = append(list, sm.Status(core))
+	}
+	return list
+}
+
+func (sm *ServiceManager) ListAll() []ServiceStatus {
+	return []ServiceStatus{sm.Status("mosdns"), sm.Status("mihomo"), sm.Status("singbox")}
 }
 
 func (sm *ServiceManager) Status(name string) ServiceStatus {
@@ -185,6 +193,11 @@ func (sm *ServiceManager) startWithServiceLock(ctx context.Context, name string)
 	if name == "mihomo" || name == "proxy" {
 		if err := sm.app.prepareMihomoRuntimeConfig(); err != nil {
 			return sm.Status(name), fmt.Errorf("prepare Mihomo runtime policy: %w", err)
+		}
+	}
+	if name == "singbox" {
+		if err := sm.app.prepareSingBoxRuntimeConfig(); err != nil {
+			return sm.Status(name), fmt.Errorf("prepare Sing-Box runtime config: %w", err)
 		}
 	}
 	if name == "mosdns" {
@@ -458,7 +471,7 @@ func (sm *ServiceManager) Restart(ctx context.Context, name string) (ServiceStat
 
 func (sm *ServiceManager) StopAll(ctx context.Context) error {
 	var errs []string
-	for _, name := range []string{"mosdns", "mihomo"} {
+	for _, name := range []string{"mosdns", "mihomo", "singbox"} {
 		if _, err := sm.stop(ctx, name, false); err != nil {
 			errs = append(errs, err.Error())
 		}
@@ -494,7 +507,7 @@ func (sm *ServiceManager) Shutdown(ctx context.Context) error {
 
 func (sm *ServiceManager) StartEnabled(ctx context.Context) []string {
 	var errs []string
-	for _, name := range []string{"mosdns", "mihomo"} {
+	for _, name := range []string{"mosdns", "mihomo", "singbox"} {
 		if sm.app.setting(serviceDesiredKey(name), "") != "true" {
 			continue
 		}
@@ -580,10 +593,52 @@ func (sm *ServiceManager) setDesired(name string, enabled bool) {
 }
 
 func serviceDesiredKey(name string) string {
-	if name == "proxy" || name == "clash" {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "proxy", "clash":
 		name = "mihomo"
+	case "sing-box", "singbox":
+		name = "singbox"
 	}
 	return "service." + name + ".enabled"
+}
+
+func (a *App) activeProxyCore() string {
+	if a == nil || a.DB == nil {
+		return "mihomo"
+	}
+	var core string
+	if err := a.DB.QueryRow(`select coalesce(proxy_core,'mihomo') from system_setups order by id desc limit 1`).Scan(&core); err != nil {
+		return "mihomo"
+	}
+	return normalizeProxyCore(core)
+}
+
+func (a *App) activeProxyCoreOrDefault() string {
+	core := a.activeProxyCore()
+	if core == "singbox" {
+		return "singbox"
+	}
+	return "mihomo"
+}
+
+func normalizeProxyCore(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "singbox", "sing-box":
+		return "singbox"
+	case "none", "disabled":
+		return "none"
+	default:
+		return "mihomo"
+	}
+}
+
+func singboxRuntimeConfigPath(dataDir string) string {
+	return filepath.Join(dataDir, "configs", "singbox", "config.runtime.json")
+}
+
+func (a *App) prepareSingBoxRuntimeConfig() error {
+	// Expanded in WP-18 with full Mihomo->Sing-Box compilation and custom JSON normalization.
+	return nil
 }
 
 type serviceSpec struct {
@@ -599,8 +654,8 @@ type serviceSpec struct {
 
 func (sm *ServiceManager) spec(name string) (serviceSpec, error) {
 	root := sm.app.DataDir
-	switch name {
-	case "mihomo", "proxy":
+	switch normalizeServiceName(name) {
+	case "mihomo":
 		bin := sm.app.currentMihomoBinaryPath()
 		cfg := mihomoRuntimeConfigPath(root)
 		return serviceSpec{
@@ -612,6 +667,20 @@ func (sm *ServiceManager) spec(name string) (serviceSpec, error) {
 			Stdout:      filepath.Join(root, "logs/mihomo.out.log"),
 			Stderr:      filepath.Join(root, "logs/mihomo.err.log"),
 			PIDFile:     filepath.Join(root, "data/mihomo.pid"),
+		}, nil
+	case "singbox":
+		bin := sm.app.currentSingBoxBinaryPath()
+		cfgDir := filepath.Join(root, "configs/singbox")
+		cfg := singboxRuntimeConfigPath(root)
+		return serviceSpec{
+			DisplayName: "Sing-Box",
+			Binary:      bin,
+			Args:        []string{"run", "-D", cfgDir, "-c", cfg},
+			Dir:         cfgDir,
+			Config:      cfg,
+			Stdout:      filepath.Join(root, "logs/singbox.out.log"),
+			Stderr:      filepath.Join(root, "logs/singbox.err.log"),
+			PIDFile:     filepath.Join(root, "data/singbox.pid"),
 		}, nil
 	case "mosdns":
 		bin := firstExisting(
@@ -640,6 +709,15 @@ func (a *App) currentMihomoBinaryPath() string {
 		filepath.Join(root, "mihomo"),
 		filepath.Join(root, "latest", "mihomo"),
 		filepath.Join(root, "mihomo-linux-amd64"),
+	)
+}
+
+func (a *App) currentSingBoxBinaryPath() string {
+	root := filepath.Join(a.DataDir, "data", "binaries", "singbox")
+	return firstExisting(
+		filepath.Join(root, "sing-box"),
+		filepath.Join(root, "singbox"),
+		filepath.Join(root, "latest", "sing-box"),
 	)
 }
 
