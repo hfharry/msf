@@ -161,7 +161,7 @@ for v6, bypass in [(True, False), (True, True), (False, False), (False, True)]:
     assert "15001:" in subprocess.check_output(["ip", "-6", "-N", "rule", "show"], text=True)
     print(f"netns combo (v6={v6}, bypass={bypass}) PASS")
 
-# Dual-core compile preview & stopped-runtime switch to Sing-Box
+# Dual-core compile preview & strict fail-closed preflight + stopped-runtime switch to Sing-Box
 import os
 st, prev = req("POST", "/api/v1/singbox/compile-preview", {}, token=token)
 assert st == 200 and prev.get("data", {}).get("report", {}).get("compiled_groups", 0) >= 10, f"compile-preview failed: {st} {prev}"
@@ -174,13 +174,20 @@ for bpath in (sb_bin, mh_bin):
         f.write("#!/bin/sh\nexit 0\n")
     os.chmod(bpath, 0o755)
 st, _ = req("POST", "/api/v1/network/runtime/stop", {}, token=token)
+# In isolated netns (no internet), template rule-sets are unreachable -> strict preflight MUST reject with 400.
+st_blocked, sw_blocked = req("POST", "/api/v1/proxy/core/switch", {"target": "singbox", "auto_install": False}, token=token)
+assert st_blocked == 400, f"expected 400 strict preflight rejection when rule-sets unreachable offline, got {st_blocked} {sw_blocked}"
+# Seed a self-contained Mihomo YAML and verify offline switch to singbox succeeds.
+mihomo_cfg = os.path.join(DATA_DIR, "configs", "mihomo", "config.yaml")
+with open(mihomo_cfg, "w") as f:
+    f.write("mixed-port: 7892\nmode: rule\nrules:\n  - MATCH,DIRECT\n")
 st, sw = req("POST", "/api/v1/proxy/core/switch", {"target": "singbox", "auto_install": False}, token=token)
 assert st == 200 and sw.get("data", {}).get("active_core") == "singbox", f"switch to singbox failed: {st} {sw}"
 rt_path = os.path.join(DATA_DIR, "configs", "singbox", "config.runtime.json")
 with open(rt_path) as f:
     rt_doc = json.load(f)
 assert rt_doc.get("route", {}).get("default_mark") == 255, f"expected default_mark=255 in {rt_path}"
-print("dual-core compile-preview + singbox switch PASS")
+print("dual-core compile-preview + strict preflight + singbox switch PASS")
 PY
 
 # Verify msf doctor --json outputs valid structured report with proxy_core=singbox

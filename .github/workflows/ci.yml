@@ -32,7 +32,7 @@ jobs:
           set -euo pipefail
           git diff --check
           sh -n packaging/install.sh packaging/uninstall.sh scripts/release/verify-linux-release-assets.sh
-          bash -n scripts/ci/linux-kernel-netns-smoke.sh
+          bash -n scripts/ci/linux-kernel-netns-smoke.sh scripts/ci/run-dual-core-live-e2e.sh
           unformatted="$(gofmt -l $(git ls-files '*.go'))"
           if [[ -n "$unformatted" ]]; then
             echo "$unformatted"
@@ -74,7 +74,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          make linux-release-assets VERSION=0.7.1-ci RELEASE_TAG=v0.7.1-ci
+          make linux-release-assets VERSION=0.8.1-ci RELEASE_TAG=v0.8.1-ci
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./internal/cloudflareredirect
 
       - name: Run Linux kernel nftables atomic reload and netns smoke tests
@@ -88,3 +88,17 @@ jobs:
           go test -c ./internal/server -o "$RUNNER_TEMP/server.test"
           sudo MSF_TEST_NFT=1 "$RUNNER_TEMP/server.test" -test.run='^TestNFTAtomicReload$' -test.v
           sudo bash scripts/ci/linux-kernel-netns-smoke.sh dist/msf-linux-amd64
+
+  dual-core-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run pinned real dual-core (Mihomo + Sing-Box reF1nd) live E2E
+        shell: bash
+        run: bash scripts/ci/run-dual-core-live-e2e.sh
