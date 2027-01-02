@@ -41,6 +41,9 @@ func (a *App) captureMihomoMutationSnapshot(includeManual bool) (mihomoMutationS
 	if includeManual {
 		rels = append(rels, "configs/mihomo/proxy_providers/msf_manual.yaml")
 	}
+	if a.activeProxyCore() == "singbox" && a.singboxConfigMode() != "custom" {
+		rels = append(rels, singboxActiveConfigRelPath, "configs/singbox/config.runtime.json")
+	}
 	snapshot := make(mihomoMutationSnapshot, len(rels))
 	for _, rel := range rels {
 		content, err := a.readTextFile(rel)
@@ -87,7 +90,48 @@ func (a *App) applyMihomoConfigMutationWithRestart(ctx context.Context, includeM
 		return false, err
 	}
 	if !restart {
+		if a.singboxConfigMode() != "custom" {
+			if err := a.prepareSingBoxRuntimeConfig(); err != nil && a.activeProxyCore() == "singbox" {
+				_ = a.restoreMihomoMutationSnapshot(snapshot)
+				return false, fmt.Errorf("compile sing-box config: %w", err)
+			}
+		}
 		return false, nil
+	}
+	if a.activeProxyCore() == "singbox" && a.singboxConfigMode() != "custom" {
+		if err := a.prepareSingBoxRuntimeConfig(); err != nil {
+			_ = a.restoreMihomoMutationSnapshot(snapshot)
+			return false, fmt.Errorf("compile sing-box config: %w", err)
+		}
+		if !a.Services.Status("singbox").Installed {
+			return false, nil
+		}
+		if err := a.validateSingBoxRuntimeConfig(ctx); err != nil {
+			_ = a.restoreMihomoMutationSnapshot(snapshot)
+			return false, fmt.Errorf("sing-box validation failed, old configuration restored: %w", err)
+		}
+		snapMode, snapGroups := a.captureProxySelectionSnapshot("singbox")
+		status, restartErr := a.Services.Restart(ctx, "singbox")
+		if restartErr == nil && status.Running {
+			restartErr = a.probeMihomoConfigController(ctx)
+			if restartErr == nil {
+				_, _ = a.replayProxySelectionSnapshot(snapMode, snapGroups)
+				return true, nil
+			}
+		}
+		if restartErr == nil {
+			restartErr = fmt.Errorf("singbox is not running after restart")
+		}
+		if rollbackErr := a.restoreMihomoMutationSnapshot(snapshot); rollbackErr != nil {
+			return false, fmt.Errorf("restart failed: %v; rollback failed: %w", restartErr, rollbackErr)
+		}
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer rbCancel()
+		if _, recoveryErr := a.Services.Restart(rbCtx, "singbox"); recoveryErr != nil {
+			return false, fmt.Errorf("restart failed: %v; old configuration restored but recovery restart failed: %w", restartErr, recoveryErr)
+		}
+		_, _ = a.replayProxySelectionSnapshot(snapMode, snapGroups)
+		return false, fmt.Errorf("restart failed, old configuration restored: %w", restartErr)
 	}
 	if !a.Services.Status("mihomo").Installed {
 		return false, nil
@@ -96,6 +140,9 @@ func (a *App) applyMihomoConfigMutationWithRestart(ctx context.Context, includeM
 	if restartErr == nil && status.Running {
 		restartErr = a.probeMihomoConfigController(ctx)
 		if restartErr == nil {
+			if a.singboxConfigMode() != "custom" {
+				_ = a.prepareSingBoxRuntimeConfig()
+			}
 			return true, nil
 		}
 	}

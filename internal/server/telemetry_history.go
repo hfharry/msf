@@ -159,6 +159,18 @@ func (s *telemetryHistoryStore) reset() {
 	s.cpuMu.Unlock()
 }
 
+// resetProxyTrafficTelemetryBaseline clears the cached proxy core connection
+// totals after a dual-core hot-switch so the rate delta never spikes or goes
+// negative when the new core starts counting from zero.
+func (a *App) resetProxyTrafficTelemetryBaseline() {
+	if a == nil || a.telemetry == nil {
+		return
+	}
+	a.telemetry.mu.Lock()
+	a.telemetry.mihomoConnCache = mihomoConnSummaryCache{}
+	a.telemetry.mu.Unlock()
+}
+
 func (s *telemetryHistoryStore) recordSystem(sample systemHistorySample) {
 	if s == nil || sample.TimestampSec <= 0 {
 		return

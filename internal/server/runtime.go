@@ -20,7 +20,9 @@ type RuntimeRestoreReport struct {
 
 func (a *App) SetConfiguredRuntimeDesired(cfg SetupConfig) {
 	cfg.defaults()
-	a.Services.setDesired("mihomo", strings.EqualFold(cfg.ProxyCore, "mihomo"))
+	activeCore := normalizeProxyCore(cfg.ProxyCore)
+	a.Services.setDesired("mihomo", activeCore == "mihomo")
+	a.Services.setDesired("singbox", activeCore == "singbox")
 	a.Services.setDesired("mosdns", cfg.MosDNSEnabled)
 	a.setSetting(nftDesiredKey, boolSetting(shouldRestoreNFT(cfg)))
 	if a.setting(networkRuntimeDesiredKey, "") == "" {
@@ -119,11 +121,12 @@ func (a *App) RestoreConfiguredRuntime(ctx context.Context) RuntimeRestoreReport
 	}
 	report.Errors = append(report.Errors, a.Services.StartEnabled(ctx)...)
 	report.Services = a.Services.List()
-	mihomoRequired := a.setting(serviceDesiredKey("mihomo"), "") == "true"
+	activeCore := normalizeProxyCore(cfg.ProxyCore)
+	proxyRequired := activeCore != "none" && a.setting(serviceDesiredKey(activeCore), "") == "true"
 	mosdnsRequired := cfg.AutoSetDNS && a.setting(serviceDesiredKey("mosdns"), "") == "true"
-	mihomoDown := mihomoRequired && !a.Services.Status("mihomo").Running
+	proxyDown := proxyRequired && !a.Services.Status(activeCore).Running
 	mosdnsDown := mosdnsRequired && !a.Services.Status("mosdns").Running
-	if (shouldRestoreNFT(cfg) && mihomoDown) || mosdnsDown {
+	if (shouldRestoreNFT(cfg) && proxyDown) || mosdnsDown {
 		msg := "skipped applying platform network because required managed core failed to start"
 		report.Errors = append(report.Errors, msg)
 		log.Print(msg)
@@ -143,6 +146,9 @@ func (a *App) RestoreConfiguredRuntime(ctx context.Context) RuntimeRestoreReport
 		}
 		if err := a.setMihomoRuntimeMode(mode); err != nil {
 			report.Errors = append(report.Errors, err.Error())
+		}
+		if selections := a.loadPersistedProxySelections(); len(selections) > 0 {
+			_, _ = a.replayProxySelectionSnapshot(mode, selections)
 		}
 	}
 	if runtime.GOOS == "linux" {
@@ -191,8 +197,12 @@ func (a *App) backfillConfiguredRuntimeDesired() {
 		return
 	}
 	cfg.defaults()
+	activeCore := normalizeProxyCore(cfg.ProxyCore)
 	if a.setting(serviceDesiredKey("mihomo"), "") == "" {
-		a.Services.setDesired("mihomo", strings.EqualFold(cfg.ProxyCore, "mihomo"))
+		a.Services.setDesired("mihomo", activeCore == "mihomo")
+	}
+	if a.setting(serviceDesiredKey("singbox"), "") == "" {
+		a.Services.setDesired("singbox", activeCore == "singbox")
 	}
 	if a.setting(serviceDesiredKey("mosdns"), "") == "" {
 		a.Services.setDesired("mosdns", cfg.MosDNSEnabled)

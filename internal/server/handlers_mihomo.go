@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -480,12 +481,19 @@ func (a *App) handleMihomoProxies(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleMihomoProxySelect(w http.ResponseWriter, r *http.Request) {
-	path := "/proxies/" + url.PathEscape(r.PathValue("name"))
+	group := r.PathValue("name")
+	path := "/proxies/" + url.PathEscape(group)
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 	raw, ok, err := a.mihomoControllerJSON(http.MethodPut, path, body)
 	if !ok {
 		writeMihomoControllerError(w, err)
 		return
+	}
+	var payload struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(body, &payload) == nil && strings.TrimSpace(payload.Name) != "" {
+		a.savePersistedProxySelection(group, payload.Name)
 	}
 	data := map[string]any{"updated": true}
 	if item, ok := raw.(map[string]any); ok {
