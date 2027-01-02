@@ -117,6 +117,11 @@ type App struct {
 	mihomoVersionModTime    int64
 	mihomoVersionSize       int64
 	mihomoVersionValue      string
+	singboxVersionMu        sync.Mutex
+	singboxVersionPath      string
+	singboxVersionModTime   int64
+	singboxVersionSize      int64
+	singboxVersionValue     string
 }
 
 type assistantCancelEntry struct {

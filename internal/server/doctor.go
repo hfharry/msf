@@ -29,6 +29,7 @@ type DoctorReport struct {
 	DataDir     string        `json:"data_dir"`
 	ServiceName string        `json:"service_name"`
 	Initialized bool          `json:"initialized"`
+	ProxyCore   string        `json:"proxy_core"`
 	ProxyMode   string        `json:"proxy_mode"`
 	WebPort     string        `json:"web_port"`
 	EnableIPv6  bool          `json:"enable_ipv6"`
@@ -60,6 +61,7 @@ func (a *App) RunDoctorReport(ctx context.Context, serviceName string) DoctorRep
 		proxyMode = "nftables"
 	}
 
+	activeCore := a.activeProxyCoreOrDefault()
 	report := DoctorReport{
 		Version:     a.Version,
 		BootID:      a.BootID,
@@ -68,6 +70,7 @@ func (a *App) RunDoctorReport(ctx context.Context, serviceName string) DoctorRep
 		DataDir:     a.DataDir,
 		ServiceName: serviceName,
 		Initialized: initialized,
+		ProxyCore:   activeCore,
 		ProxyMode:   proxyMode,
 		WebPort:     webPort,
 		EnableIPv6:  cfg.EnableIPv6,
@@ -85,7 +88,7 @@ func (a *App) RunDoctorReport(ctx context.Context, serviceName string) DoctorRep
 	}
 
 	// 1. Required data directories.
-	for _, rel := range []string{"configs/mosdns", "configs/mihomo", "configs/network", "logs", "database", "data/binaries"} {
+	for _, rel := range []string{"configs/mosdns", "configs/mihomo", "configs/singbox", "configs/network", "logs", "database", "data/binaries"} {
 		full := filepath.Join(a.DataDir, rel)
 		if info, err := os.Stat(full); err != nil {
 			addCheck("dir."+strings.ReplaceAll(rel, "/", "_"), "storage", "fail", rel+" missing", err.Error())
@@ -96,10 +99,19 @@ func (a *App) RunDoctorReport(ctx context.Context, serviceName string) DoctorRep
 		}
 	}
 
-	// 2. Managed child services.
+	// 2. Managed child services (active core enforced; standby core never fails).
 	svcByName := map[string]ServiceStatus{}
-	for _, st := range a.Services.List() {
+	for _, st := range a.Services.ListAll() {
 		svcByName[st.Name] = st
+		isStandby := (st.Name == "mihomo" || st.Name == "singbox") && st.Name != activeCore
+		if isStandby {
+			if st.Installed {
+				addCheck("service."+st.Name+"_standby", "service", "ok", st.Name+" standby (installed)", fmt.Sprintf("binary=%s", st.BinaryPath))
+			} else {
+				addCheck("service."+st.Name+"_standby", "service", "warn", st.Name+" standby binary not preinstalled", fmt.Sprintf("binary=%s", st.BinaryPath))
+			}
+			continue
+		}
 		desired := a.setting(serviceDesiredKey(st.Name), "") == "true"
 		detail := fmt.Sprintf("pid=%d binary=%s", st.PID, st.BinaryPath)
 		switch {
@@ -174,8 +186,8 @@ func (a *App) RunDoctorReport(ctx context.Context, serviceName string) DoctorRep
 		tpListening, tpDetail := doctorProbeUDPListener(ctx, 7896)
 		if tpListening {
 			addCheck("port.tproxy", "port", "ok", "tproxy udp :7896 listening", tpDetail)
-		} else if svcByName["mihomo"].Running {
-			addCheck("port.tproxy", "port", "fail", "mihomo running in nftables mode but udp :7896 not listening", tpDetail)
+		} else if svcByName[activeCore].Running {
+			addCheck("port.tproxy", "port", "fail", activeCore+" running in nftables mode but udp :7896 not listening", tpDetail)
 		} else {
 			addCheck("port.tproxy", "port", "warn", "tproxy udp :7896 not listening", tpDetail)
 		}

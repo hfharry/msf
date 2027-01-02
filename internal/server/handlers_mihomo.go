@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -162,9 +163,16 @@ func (a *App) handleMihomoVersionSwitch(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *App) handleMihomoLogs(w http.ResponseWriter, r *http.Request) {
-	lines := filterLogLines(a.serviceLogLines("mihomo", queryInt(r, "lines", 500)), r)
+	core := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("core")))
+	if core == "sing-box" {
+		core = "singbox"
+	}
+	if core != "mihomo" && core != "singbox" {
+		core = a.activeProxyCoreOrDefault()
+	}
+	lines := filterLogLines(a.serviceLogLines(core, queryInt(r, "lines", 500)), r)
 	entries := structuredLogLines(lines)
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "lines": lines, "logs": entries, "data": entries, "content": strings.Join(lines, "\n")})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "active_core": core, "lines": lines, "logs": entries, "data": entries, "content": strings.Join(lines, "\n")})
 }
 
 func (a *App) handleMihomoInstall(w http.ResponseWriter, r *http.Request) {
@@ -480,12 +488,19 @@ func (a *App) handleMihomoProxies(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleMihomoProxySelect(w http.ResponseWriter, r *http.Request) {
-	path := "/proxies/" + url.PathEscape(r.PathValue("name"))
+	group := r.PathValue("name")
+	path := "/proxies/" + url.PathEscape(group)
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 	raw, ok, err := a.mihomoControllerJSON(http.MethodPut, path, body)
 	if !ok {
 		writeMihomoControllerError(w, err)
 		return
+	}
+	var payload struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(body, &payload) == nil && strings.TrimSpace(payload.Name) != "" {
+		a.savePersistedProxySelection(group, payload.Name)
 	}
 	data := map[string]any{"updated": true}
 	if item, ok := raw.(map[string]any); ok {

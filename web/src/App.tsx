@@ -230,9 +230,12 @@ export function App() {
       <Route path="/mosdns/logs" element={protectedRoute(<MosdnsLogsPage />)} />
 
       <Route path="/proxy" element={protectedRoute(<ProxyPage />)} />
-      <Route path="/proxy/overview" element={<Navigate to="/proxy" replace />} />
-      <Route path="/proxy/config" element={<Navigate to="/mihomo/config" replace />} />
-      <Route path="/proxy/logs" element={<Navigate to="/mihomo/logs" replace />} />
+      <Route path="/proxy/overview" element={protectedRoute(<MihomoOverviewPage />)} />
+      <Route path="/proxy/proxies" element={protectedRoute(<MihomoProxiesPage />)} />
+      <Route path="/proxy/rules" element={protectedRoute(<MihomoRulesPage />)} />
+      <Route path="/proxy/connections" element={protectedRoute(<MihomoConnectionsPage />)} />
+      <Route path="/proxy/config" element={protectedRoute(<MihomoConfigPage />)} />
+      <Route path="/proxy/logs" element={protectedRoute(<MihomoLogsPage />)} />
       <Route path="/proxy/mihomo" element={<Navigate to="/mihomo/overview" replace />} />
       <Route path="/proxy/mihomo/proxies" element={<Navigate to="/mihomo/proxies" replace />} />
       <Route path="/proxy/mihomo/rules" element={<Navigate to="/mihomo/rules" replace />} />

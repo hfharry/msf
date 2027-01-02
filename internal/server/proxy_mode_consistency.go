@@ -47,7 +47,15 @@ func (a *App) validateGeneratedProxyModeFiles(cfg SetupConfig) error {
 	if err := validateProxyModeDocuments(cfg, mihomo, network, fileExists(filepath.Join(a.DataDir, "configs/network/network.nft"))); err != nil {
 		return err
 	}
-	return validateIPv6Documents(cfg, mihomo, network)
+	if err := validateIPv6Documents(cfg, mihomo, network); err != nil {
+		return err
+	}
+	if normalizeProxyCore(cfg.ProxyCore) == "singbox" && a.singboxConfigMode() != "custom" {
+		if _, err := os.Stat(filepath.Join(a.DataDir, singboxActiveConfigRelPath)); err != nil {
+			return fmt.Errorf("sing-box config missing while proxy_core=singbox: %w", err)
+		}
+	}
+	return nil
 }
 
 func validateProxyModeDocuments(cfg SetupConfig, mihomo, network map[string]any, nftExists bool) error {

@@ -84,12 +84,31 @@ export function useMihomoTrafficStream() {
         connect();
       }
     };
+    const onCoreSwitching = () => {
+      window.clearTimeout(reconnectTimer);
+      socket?.close();
+      socket = null;
+      setState({ connected: false, sample: null });
+    };
+    const onCoreChanged = () => {
+      window.clearTimeout(reconnectTimer);
+      retryDelay = 2000;
+      if (!stopped && document.visibilityState === "visible") {
+        socket?.close();
+        socket = null;
+        connect();
+      }
+    };
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("msf:proxy-core-switching", onCoreSwitching);
+    window.addEventListener("msf:proxy-core-changed", onCoreChanged);
 
     connect();
     return () => {
       stopped = true;
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("msf:proxy-core-switching", onCoreSwitching);
+      window.removeEventListener("msf:proxy-core-changed", onCoreChanged);
       window.clearTimeout(reconnectTimer);
       socket?.close();
     };

@@ -296,9 +296,7 @@ func applySetupStringDefaults(cfg *SetupConfig) {
 	if cfg.NFTProxyPolicy == "" {
 		cfg.NFTProxyPolicy = "direct_default"
 	}
-	if cfg.ProxyCore == "" || cfg.ProxyCore == "singbox" {
-		cfg.ProxyCore = "mihomo"
-	}
+	cfg.ProxyCore = normalizeProxyCore(cfg.ProxyCore)
 	if IsMacOSRuntime() {
 		cfg.LinuxProxyMode = "tun"
 		cfg.AutoSetDNS = true

@@ -535,7 +535,7 @@ func (a *App) insertInitializedSetup(cfg SetupConfig) (int64, error) {
 	now := time.Now()
 	res, err := a.DB.Exec(`insert into system_setups(created_at,updated_at,username,email,timezone,web_port,amd64v3_enabled,selected_interface,mihomo_core_type,auto_set_dns,dns_on,dns_off,enable_ipv6,fake_ip_range_v4,fake_ip_range_v6,linux_proxy_mode,nft_proxy_policy,proxy_core,mos_dns_enabled,subscription_urls,mihomo_proxies,github_proxy_enabled,github_https_proxy,github_http_proxy,github_socks5_proxy,github_accelerator_enabled,github_accelerator_url,is_initialized)
 		values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,true)`,
-		now, now, cfg.Username, cfg.Email, cfg.Timezone, cfg.WebPort, cfg.AMD64v3Enabled, cfg.SelectedInterface, cfg.MihomoCoreType, cfg.AutoSetDNS, cfg.DNSOn, cfg.DNSOff, cfg.EnableIPv6, cfg.FakeIPRangeV4, cfg.FakeIPRangeV6, cfg.LinuxProxyMode, cfg.NFTProxyPolicy, "mihomo", true, cfg.SubscriptionURLs, cfg.MihomoProxies, cfg.GitHubProxyEnabled, cfg.GitHubHTTPSProxy, cfg.GitHubHTTPProxy, cfg.GitHubSocks5Proxy, cfg.GitHubAcceleratorEnabled, cfg.GitHubAcceleratorURL)
+		now, now, cfg.Username, cfg.Email, cfg.Timezone, cfg.WebPort, cfg.AMD64v3Enabled, cfg.SelectedInterface, cfg.MihomoCoreType, cfg.AutoSetDNS, cfg.DNSOn, cfg.DNSOff, cfg.EnableIPv6, cfg.FakeIPRangeV4, cfg.FakeIPRangeV6, cfg.LinuxProxyMode, cfg.NFTProxyPolicy, normalizeProxyCore(cfg.ProxyCore), true, cfg.SubscriptionURLs, cfg.MihomoProxies, cfg.GitHubProxyEnabled, cfg.GitHubHTTPSProxy, cfg.GitHubHTTPProxy, cfg.GitHubSocks5Proxy, cfg.GitHubAcceleratorEnabled, cfg.GitHubAcceleratorURL)
 	if err != nil {
 		return 0, err
 	}
@@ -1183,9 +1183,15 @@ func (a *App) setupMissingComponentsForConfig(cfg SetupConfig) []string {
 	if cfg.MosDNSEnabled && !a.setupComponentInstalled("mosdns") {
 		missing = append(missing, "mosdns")
 	}
-	if strings.EqualFold(cfg.ProxyCore, "mihomo") || cfg.ProxyCore == "" {
+	wantDual := cfg.PreinstallDualCore != nil && *cfg.PreinstallDualCore
+	if wantDual || strings.EqualFold(cfg.ProxyCore, "mihomo") || cfg.ProxyCore == "" {
 		if !a.setupComponentInstalled("mihomo") {
 			missing = append(missing, "mihomo")
+		}
+	}
+	if wantDual || strings.EqualFold(cfg.ProxyCore, "singbox") {
+		if !a.setupComponentInstalled("singbox") {
+			missing = append(missing, "singbox")
 		}
 	}
 	return missing

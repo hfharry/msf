@@ -1,10 +1,11 @@
 "use client";
 
 import { useState } from "react";
-import { Network, Play, RefreshCw, Square, TriangleAlert, Zap } from "lucide-react";
+import { Network, Play, RefreshCw, Square, TriangleAlert, Zap, Box } from "lucide-react";
 import { api, apiData, formatBytes, formatPercent } from "@/lib/api";
 import { useApiPath } from "@/lib/use-api";
 import { ToastStack, type ToastItem } from "@/components/rules/RuleDialogs";
+import { DualCoreSwitchCard } from "@/components/proxy/DualCoreSwitchCard";
 
 type Engine = "mihomo" | "singbox";
 
@@ -35,8 +36,10 @@ function displayUptime(value: unknown) {
 export function ProxyServiceManager() {
   const [busy, setBusy] = useState("");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const mihomo = useApiPath<any>("/api/v1/mihomo/status", [], 3000);
-  const current = normalizeStatus(mihomo.data);
+  const coreState = useApiPath<any>("/api/v1/proxy/core", [], 3000);
+  const coreData = normalizeStatus(coreState.data);
+  const activeEngine: Engine = coreData.active_core === "singbox" ? "singbox" : "mihomo";
+  const current = normalizeStatus({ data: coreData.cores?.[activeEngine] || {} });
   const currentStatus = String(current.status ?? "").toLowerCase();
   const starting = currentStatus === "starting";
   const running = !starting && Boolean(current.running || currentStatus === "running");
@@ -50,13 +53,13 @@ export function ProxyServiceManager() {
   };
 
   const reload = () => {
-    void mihomo.reload();
+    void coreState.reload();
   };
 
   const runAction = async (action: "start" | "stop" | "restart") => {
-    const service = "mihomo";
+    const service = activeEngine;
     setBusy(action);
-    showToast(`Mihomo 正在${action === "start" ? "启动" : action === "stop" ? "停止" : "重启"}...`);
+    showToast(`${activeEngine === "singbox" ? "Sing-Box" : "Mihomo"} 正在${action === "start" ? "启动" : action === "stop" ? "停止" : "重启"}...`);
     try {
       const payload = await api<any>(`/api/v1/services/${service}/${action}?wait=1&timeout=5`, { method: "POST" });
       if (payload.success === false) throw new Error(payload.error || "服务操作失败");
@@ -78,13 +81,15 @@ export function ProxyServiceManager() {
         </div>
         <div>
           <h1 className="text-xl md:text-2xl font-bold leading-none text-foreground">代理服务管理</h1>
-          <p className="text-xs md:text-sm text-muted-foreground mt-0.5">Mihomo 代理核心运行管理</p>
+          <p className="text-xs md:text-sm text-muted-foreground mt-0.5">Mihomo / Sing-Box (reF1nd) 双核心运行管理</p>
         </div>
       </div>
 
-      <div className="grid gap-3 md:grid-cols-1">
+      <DualCoreSwitchCard onSwitched={() => reload()} />
+
+      <div className="hidden">
         {[
-          { key: "mihomo" as Engine, label: "Mihomo", data: normalizeStatus(mihomo.data), icon: Zap },
+          { key: activeEngine, label: activeEngine === "singbox" ? "Sing-Box" : "Mihomo", data: current, icon: activeEngine === "singbox" ? Box : Zap },
         ].map(({ key, label, data, icon: Icon }) => {
           const itemStatus = String(data.status ?? "").toLowerCase();
           const isStarting = itemStatus === "starting";

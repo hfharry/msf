@@ -156,6 +156,7 @@ export const defaultForm = {
   linux_proxy_mode: "nft",
   nft_proxy_policy: "direct_default",
   proxyCore: "mihomo",
+  preinstall_dual_core: true,
   mosdnsEnabled: true,
   subscription_urls: "",
   mihomo_proxies: "",
@@ -238,14 +239,15 @@ function normalizeDownloadComponents(value: unknown, form?: SetupForm) {
   const out: string[] = [];
   const add = (item: unknown) => {
     const component = String(item || "").trim().toLowerCase();
-    if (!component || component === "singbox" || component === "sing-box") return;
-    const normalized = component === "zashboard" || component === "ui" ? "mihomo" : component;
-    if ((normalized === "mosdns" || normalized === "mihomo") && !out.includes(normalized)) out.push(normalized);
+    if (!component) return;
+    const normalized = component === "zashboard" || component === "ui" ? "mihomo" : component === "sing-box" ? "singbox" : component;
+    if ((normalized === "mosdns" || normalized === "mihomo" || normalized === "singbox") && !out.includes(normalized)) out.push(normalized);
   };
   raw.forEach(add);
   if (out.length === 0 && form) {
     if (form.mosdnsEnabled) add("mosdns");
-    if (form.proxyCore === "mihomo") add("mihomo");
+    if (form.preinstall_dual_core || form.proxyCore === "mihomo") add("mihomo");
+    if (form.preinstall_dual_core || form.proxyCore === "singbox") add("singbox");
   }
   return out;
 }
@@ -1804,24 +1806,35 @@ export function SetupPage() {
                   <div className="mt-3 grid gap-2 sm:grid-cols-2">
                     <button
                       type="button"
-                      disabled
-                      aria-label="Sing-box，开发中，暂不可选择"
-                      className="flex min-h-[108px] items-start gap-3 rounded-[16px] border border-border bg-background px-4 py-3 text-left opacity-60"
+                      aria-pressed={form.proxyCore === "singbox"}
+                      onClick={() => update("proxyCore", "singbox")}
+                      className={cn(
+                        "flex min-h-[108px] items-start gap-3 rounded-[16px] border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+                        form.proxyCore === "singbox"
+                          ? "border-primary/40 bg-primary/10 shadow-[inset_0_1px_0_var(--gary-edge-soft)]"
+                          : "border-border bg-background hover:border-primary/30"
+                      )}
                     >
-                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
+                      <span className={cn("flex h-8 w-8 shrink-0 items-center justify-center rounded-full", form.proxyCore === "singbox" ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground")}>
                         <Globe2 className="h-4 w-4" />
                       </span>
                       <span className="min-w-0 flex-1">
                         <span className="flex items-center gap-2 text-sm font-semibold">
-                          Sing-box <Badge>开发中</Badge>
+                          Sing-Box (reF1nd)
                         </span>
-                        <span className="mt-1 block text-xs text-muted-foreground">通用代理平台，支持多种协议</span>
+                        <span className="mt-1 block text-xs text-muted-foreground">轻量双核，原生支持负载均衡与 fallback</span>
                       </span>
-                      <Circle className="h-4 w-4 text-muted-foreground" />
+                      <Circle className={cn("h-4 w-4", form.proxyCore === "singbox" ? "fill-primary text-primary" : "text-muted-foreground")} />
                     </button>
                     <div
                       data-setup-field="proxyCore"
-                      className="flex min-h-[108px] items-start gap-3 rounded-[16px] border border-primary/40 bg-primary/10 px-4 py-3 text-left shadow-[inset_0_1px_0_var(--gary-edge-soft)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                      onClick={() => update("proxyCore", "mihomo")}
+                      className={cn(
+                        "flex min-h-[108px] cursor-pointer items-start gap-3 rounded-[16px] border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+                        form.proxyCore === "mihomo"
+                          ? "border-primary/40 bg-primary/10 shadow-[inset_0_1px_0_var(--gary-edge-soft)]"
+                          : "border-border bg-background hover:border-primary/30"
+                      )}
                     >
                       <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
                         <ShieldCheck className="h-4 w-4" />
@@ -1864,9 +1877,18 @@ export function SetupPage() {
                             </span>
                           </span>
                       </span>
-                      <Circle className="h-4 w-4 fill-primary text-primary" />
+                      <Circle className={cn("h-4 w-4", form.proxyCore === "mihomo" ? "fill-primary text-primary" : "text-muted-foreground")} />
                     </div>
                   </div>
+                  <label className="mt-3 flex cursor-pointer items-center gap-2 rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs text-foreground">
+                    <input
+                      type="checkbox"
+                      checked={form.preinstall_dual_core}
+                      onChange={(e) => update("preinstall_dual_core", e.target.checked)}
+                      className="h-4 w-4 rounded border-border accent-primary"
+                    />
+                    <span>同时预装双核心二进制（约 +25MB，支持日后离线无感热切换）</span>
+                  </label>
                 </div>
                 <div className="rounded-lg border border-border bg-card p-3">
                   <div className="mb-3 flex items-center gap-3">
@@ -2134,7 +2156,8 @@ export function SetupPage() {
                   <SummaryRow label="Web 端口" value={form.webPort} />
                   <SummaryRow label="HTTPS" value={form.enableHttps ? "启用" : "禁用"} />
                   <SummaryRow label="MosDNS" value={form.mosdnsEnabled ? "启用" : "禁用"} />
-                  <SummaryRow label="代理核心" value={form.proxyCore === "mihomo" ? "Mihomo" : form.proxyCore} />
+                  <SummaryRow label="代理核心" value={form.proxyCore === "singbox" ? "Sing-Box (reF1nd)" : form.proxyCore === "mihomo" ? "Mihomo" : form.proxyCore} />
+                  <SummaryRow label="预装双核心" value={form.preinstall_dual_core ? "是（支持离线热切）" : "否"} />
                   <SummaryRow
                     label="透明代理模式"
                     value={(preflight?.effective_proxy_mode || form.linux_proxy_mode) === "tun" ? "TUN" : "nftables"}

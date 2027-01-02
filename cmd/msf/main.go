@@ -179,6 +179,11 @@ func run(args []string) error {
 			service = fs.Arg(0)
 		}
 		return printLogs(resolveInstalledDataDirOrDefault(*configDir, configExplicit, *serviceName), *serviceName, service, *lines)
+	case "switch-core":
+		if fs.NArg() < 1 {
+			return errors.New("usage: msf switch-core <mihomo|singbox>")
+		}
+		return switchCoreCLI(resolveInstalledDataDirOrDefault(*configDir, configExplicit, *serviceName), fs.Arg(0))
 	case "doctor":
 		return runDoctor(resolveInstalledDataDirOrDefault(*configDir, configExplicit, *serviceName), *serviceName, *versionJSON)
 	case "update":
@@ -223,7 +228,8 @@ func printUsageTo(w io.Writer) {
   msf status                    查看运行状态 / Show runtime status
   msf stop                      停止 MSF 及其托管组件 / Stop MSF and managed components
   msf restart                   重启 MSF / Restart MSF
-  msf logs [msf|mosdns|mihomo]  查看日志 / Show logs
+  msf logs [msf|mosdns|mihomo|singbox|proxy]  查看日志 / Show logs
+  msf switch-core <mihomo|singbox>            切换代理核心 / Switch proxy core
   msf doctor                    检查安装和运行环境 / Check installation and runtime
   msf reset-password [--user 用户名]  安全重置管理员密码 / Securely reset an administrator password
   msf update                    更新 Linux 安装 / Update a Linux installation
@@ -779,7 +785,8 @@ func printStatus(dataDir, serviceName string) error {
 	app, err := server.New(serverOptions(dataDir))
 	if err == nil {
 		defer app.Close()
-		for _, st := range app.Services.List() {
+		fmt.Printf("proxy_core: %s\n", app.ActiveProxyCoreName())
+		for _, st := range app.Services.ListAll() {
 			fmt.Printf("%s: %s\n", st.Name, formatCLIServiceState(st))
 		}
 	}
@@ -1580,25 +1587,67 @@ func commandOutput(name string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func switchCoreCLI(dataDir, target string) error {
+	target = strings.ToLower(strings.TrimSpace(target))
+	if target == "sing-box" {
+		target = "singbox"
+	}
+	if target != "mihomo" && target != "singbox" {
+		return fmt.Errorf("invalid proxy core %q (expected mihomo or singbox)", target)
+	}
+	app, err := server.New(serverOptions(dataDir))
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	autoInstall := false
+	res, err := app.SwitchProxyCore(ctx, server.SwitchProxyCoreRequest{Target: target, AutoInstall: &autoInstall})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("switched: %s -> %s (switched=%t mode=%s groups=%d duration=%dms)\n",
+		res.PreviousCore, res.ActiveCore, res.Switched, res.ReplayedMode, len(res.ReplayedGroups), res.DurationMs)
+	return nil
+}
+
 func normalizeCLIService(service string) string {
 	switch strings.ToLower(strings.TrimSpace(service)) {
 	case "", "app", "msf", "web", "server":
 		return "msf"
+	case "singbox", "sing-box":
+		return "singbox"
 	case "proxy", "clash":
-		return "mihomo"
+		return "proxy"
 	default:
 		return strings.ToLower(strings.TrimSpace(service))
 	}
 }
 
 func cliLogPaths(dataDir, service string) []string {
-	switch normalizeCLIService(service) {
+	norm := normalizeCLIService(service)
+	if norm == "proxy" {
+		norm = "mihomo"
+		if app, err := server.New(serverOptions(dataDir)); err == nil {
+			if core := app.ActiveProxyCoreName(); core == "singbox" {
+				norm = "singbox"
+			}
+			app.Close()
+		}
+	}
+	switch norm {
 	case "mosdns":
 		return []string{
 			filepath.Join(dataDir, "logs", "mosdns.out.log"),
 			filepath.Join(dataDir, "logs", "mosdns.err.log"),
 			filepath.Join(dataDir, "logs", "mosdns.log"),
 			filepath.Join(dataDir, "configs", "logs", "mosdns.log"),
+		}
+	case "singbox":
+		return []string{
+			filepath.Join(dataDir, "logs", "singbox.out.log"),
+			filepath.Join(dataDir, "logs", "singbox.err.log"),
 		}
 	case "mihomo":
 		return []string{

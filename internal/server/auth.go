@@ -528,6 +528,7 @@ func operatorAllows(method, path string) bool {
 		"/api/v1/license-activation/activate",
 		"/api/v1/license-activation/deactivate",
 		"/api/v1/license-activation/refresh",
+		"/api/v1/proxy/core/switch",
 	}
 	for _, prefix := range deniedPrefixes {
 		if strings.HasPrefix(path, prefix) {
@@ -574,6 +575,13 @@ func viewerAllows(method, path string) bool {
 		strings.HasPrefix(path, "/api/v1/events/logs") ||
 		strings.HasPrefix(path, "/api/v1/mosdns") ||
 		strings.HasPrefix(path, "/api/v1/mihomo") ||
+		path == "/api/v1/proxy/core" ||
+		path == "/api/v1/singbox/status" ||
+		path == "/api/v1/singbox/logs" ||
+		path == "/api/v1/singbox/versions" ||
+		path == "/api/v1/sing-box/status" ||
+		path == "/api/v1/sing-box/logs" ||
+		path == "/api/v1/sing-box/versions" ||
 		strings.HasPrefix(path, "/api/v1/network/runtime") ||
 		strings.HasPrefix(path, "/api/v1/network/info") ||
 		strings.HasPrefix(path, "/api/v1/netlink/nftables/status") ||
@@ -666,6 +674,11 @@ func readScopeAllows(method, path string) bool {
 		"/api/v1/proxy/stats",
 		"/api/v1/proxy/traffic",
 		"/api/v1/proxy/logs",
+		"/api/v1/proxy/core",
+		"/api/v1/singbox/status",
+		"/api/v1/singbox/logs",
+		"/api/v1/sing-box/status",
+		"/api/v1/sing-box/logs",
 	} {
 		if strings.HasPrefix(path, prefix) {
 			return true

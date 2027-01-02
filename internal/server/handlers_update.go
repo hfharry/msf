@@ -1139,6 +1139,8 @@ func (a *App) componentRemoteInfoForCoreType(component, coreType string) (github
 			return a.fetchReleaseByTag("vernesong", "mihomo", "Prerelease-Alpha")
 		}
 		return a.fetchLatestRelease("MetaCubeX", "mihomo")
+	case "singbox":
+		return a.fetchLatestRelease("reF1nd", "sing-box-releases")
 	case "zashboard":
 		return a.fetchLatestRelease("Zephyruso", "zashboard")
 	default:
@@ -1169,6 +1171,10 @@ func (a *App) componentRemoteVersion(component string, release githubRelease) st
 				return v
 			}
 		}
+		if v := strings.TrimSpace(release.TagName); v != "" {
+			return v
+		}
+	case "singbox":
 		if v := strings.TrimSpace(release.TagName); v != "" {
 			return v
 		}
@@ -1570,6 +1576,8 @@ func (a *App) componentCurrentVersion(component string) string {
 	}
 	if component == "mihomo" {
 		target = a.currentMihomoBinaryPath()
+	} else if component == "singbox" {
+		target = a.currentSingBoxBinaryPath()
 	}
 	if _, err := os.Stat(target); err == nil {
 		if version := componentBinaryVersion(component, target); version != "" {
@@ -1581,13 +1589,19 @@ func (a *App) componentCurrentVersion(component string) string {
 }
 
 func componentBinaryVersion(component, target string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
 	switch component {
 	case "mosdns":
-		if out, err := exec.Command(target, "version").CombinedOutput(); err == nil {
+		if out, err := exec.CommandContext(ctx, target, "version").CombinedOutput(); err == nil {
 			return compactVersionOutput(string(out))
 		}
 	case "mihomo":
-		if out, err := exec.Command(target, "-v").CombinedOutput(); err == nil {
+		if out, err := exec.CommandContext(ctx, target, "-v").CombinedOutput(); err == nil {
+			return compactVersionOutput(string(out))
+		}
+	case "singbox":
+		if out, err := exec.CommandContext(ctx, target, "version").CombinedOutput(); err == nil {
 			return compactVersionOutput(string(out))
 		}
 	}
@@ -1595,11 +1609,13 @@ func componentBinaryVersion(component, target string) string {
 }
 
 func normalizeComponent(component string) string {
-	switch component {
+	switch strings.ToLower(strings.TrimSpace(component)) {
 	case "ui", "zashboard", "dashboard":
 		return "zashboard"
 	case "clash", "mihomo", "proxy":
 		return "mihomo"
+	case "singbox", "sing-box":
+		return "singbox"
 	case "mosdns":
 		return "mosdns"
 	default:
@@ -1813,6 +1829,46 @@ func componentReleaseAssetNameForCore(release githubRelease, component, goos, go
 
 func componentReleaseAssetNamesFor(release githubRelease, component, goos, goarch string, amd64v3 bool, fallbackURL string) []string {
 	component = normalizeComponent(component)
+	if component == "singbox" {
+		tag := strings.TrimSpace(release.TagName)
+		if tag == "" {
+			return nil
+		}
+		ver := strings.TrimPrefix(tag, "v")
+		switch goos {
+		case "linux":
+			switch goarch {
+			case "arm64":
+				return []string{
+					"sing-box-" + ver + "-linux-arm64-purego.tar.gz",
+					"sing-box-" + ver + "-linux-arm64-musl.tar.gz",
+					"sing-box-" + ver + "-linux-arm64-glibc.tar.gz",
+				}
+			case "amd64":
+				if amd64v3 {
+					return []string{
+						"sing-box-" + ver + "-linux-amd64v3-purego.tar.gz",
+						"sing-box-" + ver + "-linux-amd64-purego.tar.gz",
+						"sing-box-" + ver + "-linux-amd64v3-musl.tar.gz",
+						"sing-box-" + ver + "-linux-amd64-musl.tar.gz",
+					}
+				}
+				return []string{
+					"sing-box-" + ver + "-linux-amd64-purego.tar.gz",
+					"sing-box-" + ver + "-linux-amd64-musl.tar.gz",
+					"sing-box-" + ver + "-linux-amd64-glibc.tar.gz",
+				}
+			}
+		case "darwin":
+			switch goarch {
+			case "arm64":
+				return []string{"sing-box-" + ver + "-darwin-arm64.tar.gz"}
+			case "amd64":
+				return []string{"sing-box-" + ver + "-darwin-amd64.tar.gz"}
+			}
+		}
+		return nil
+	}
 	if component == "mihomo" {
 		tag := strings.TrimSpace(release.TagName)
 		if tag == "" {

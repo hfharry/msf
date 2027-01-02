@@ -26,7 +26,8 @@ var (
 )
 
 func (a *App) afterServiceStart(name string) {
-	if normalizeServiceName(strings.ToLower(strings.TrimSpace(name))) != "mihomo" {
+	norm := normalizeServiceName(strings.ToLower(strings.TrimSpace(name)))
+	if norm != "mihomo" && norm != "singbox" {
 		return
 	}
 	a.bgWG.Add(1)
@@ -38,10 +39,11 @@ func (a *App) afterServiceStart(name string) {
 
 // afterServiceAutoRestart runs after crash-recovery auto-restart succeeds so
 // memory-only runtime overrides (such as safe direct-mode keepalive) are
-// replayed onto the freshly spawned Mihomo process without duplicating PATCH
-// calls during orchestrated network-runtime transitions.
+// replayed onto the freshly spawned proxy core process without duplicating
+// PATCH calls during orchestrated network-runtime transitions.
 func (a *App) afterServiceAutoRestart(name string) {
-	if normalizeServiceName(strings.ToLower(strings.TrimSpace(name))) != "mihomo" {
+	norm := normalizeServiceName(strings.ToLower(strings.TrimSpace(name)))
+	if norm != "mihomo" && norm != "singbox" {
 		return
 	}
 	a.bgWG.Add(1)

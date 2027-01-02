@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -44,6 +45,9 @@ func configuredStartupProbe(name, config string) *startupProbe {
 func configuredStartupProbeForOS(name, config, targetOS string) *startupProbe {
 	if targetOS != "linux" {
 		return nil
+	}
+	if normalizeServiceName(name) == "singbox" || strings.HasSuffix(strings.ToLower(config), ".json") {
+		return buildSingBoxStartupProbe(config)
 	}
 	cfg, err := readYAMLMap(config)
 	if err != nil {
@@ -113,6 +117,86 @@ func configuredStartupProbeForOS(name, config, targetOS string) *startupProbe {
 			}
 			return combineSocketProbes([]socketRequirement{req})
 		}
+	}
+	return nil
+}
+
+func buildSingBoxStartupProbe(configPath string) *startupProbe {
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		Inbounds []struct {
+			Type          string `json:"type"`
+			InterfaceName string `json:"interface_name"`
+			Listen        string `json:"listen"`
+			ListenPort    int    `json:"listen_port"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil
+	}
+	var transparent []socketRequirement
+	var localFallback []socketRequirement
+	for _, ib := range cfg.Inbounds {
+		typ := strings.ToLower(strings.TrimSpace(ib.Type))
+		switch typ {
+		case "tun":
+			device := strings.TrimSpace(ib.InterfaceName)
+			if device == "" {
+				device = "singbox"
+			}
+			return &startupProbe{
+				target:    "TUN " + device,
+				stableFor: 1200 * time.Millisecond,
+				timeout:   10 * time.Second,
+				ready:     func(pid int) bool { return ownsActiveTun(pid, device) },
+				diagnose:  func(pid int) string { return diagnoseTunFailure(pid, device) },
+			}
+		case "redirect":
+			if ib.ListenPort > 0 && ib.ListenPort <= 65535 {
+				transparent = append(transparent, socketRequirement{
+					proto:              "tcp",
+					port:               ib.ListenPort,
+					expectedHost:       strings.TrimSpace(ib.Listen),
+					requireNonLoopback: true,
+				})
+			}
+		case "tproxy":
+			if ib.ListenPort > 0 && ib.ListenPort <= 65535 {
+				host := strings.TrimSpace(ib.Listen)
+				transparent = append(transparent,
+					socketRequirement{
+						proto:              "tcp",
+						port:               ib.ListenPort,
+						expectedHost:       host,
+						requireNonLoopback: true,
+					},
+					socketRequirement{
+						proto:              "udp",
+						port:               ib.ListenPort,
+						expectedHost:       host,
+						requireNonLoopback: true,
+					},
+				)
+			}
+		case "mixed", "http", "socks":
+			if ib.ListenPort > 0 && ib.ListenPort <= 65535 {
+				localFallback = append(localFallback, socketRequirement{
+					proto:        "tcp",
+					port:         ib.ListenPort,
+					expectedHost: strings.TrimSpace(ib.Listen),
+					anyAddr:      strings.TrimSpace(ib.Listen) == "",
+				})
+			}
+		}
+	}
+	if len(transparent) > 0 {
+		return combineSocketProbes(transparent)
+	}
+	if len(localFallback) > 0 {
+		return combineSocketProbes([]socketRequirement{localFallback[0]})
 	}
 	return nil
 }

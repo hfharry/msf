@@ -40,7 +40,8 @@ func (a *App) mihomoSnapshot() map[string]any {
 
 func (a *App) mihomoFullSnapshot() map[string]any {
 	cfg := a.mihomoConfigMap()
-	service := a.Services.Status("mihomo")
+	activeCore := a.activeProxyCoreOrDefault()
+	service := a.Services.Status(activeCore)
 	controllerCfg := a.mihomoControllerConfig()
 	connections := a.mihomoConnectionsPayload(nil)
 	traffic := a.mihomoTrafficFromConnections(connections, time.Now())
@@ -48,6 +49,11 @@ func (a *App) mihomoFullSnapshot() map[string]any {
 	rules := a.mihomoRulesRuntime(nil)
 	providers := a.mihomoProvidersPayload()
 	version := a.mihomoVersion()
+	if activeCore == "singbox" {
+		if v := a.singboxVersion(); v != "" {
+			version = v
+		}
+	}
 	if raw, ok, _ := a.mihomoControllerJSON(http.MethodGet, "/version", nil); ok {
 		if m, ok := raw.(map[string]any); ok {
 			version = firstNonEmpty(stringMapValue(m, "version"), stringMapValue(m, "premium"), version)
@@ -78,6 +84,7 @@ func (a *App) mihomoFullSnapshot() map[string]any {
 		}
 	}
 	snapshot := map[string]any{
+		"active_core":          activeCore,
 		"service":              service,
 		"status":               service.Status,
 		"running":              service.Running,
@@ -125,11 +132,17 @@ func (a *App) mihomoFullSnapshot() map[string]any {
 
 func (a *App) mihomoOverviewSnapshot() map[string]any {
 	cfg := a.mihomoConfigMap()
-	service := a.Services.Status("mihomo")
+	activeCore := a.activeProxyCoreOrDefault()
+	service := a.Services.Status(activeCore)
 	controllerCfg := a.mihomoControllerConfig()
 	connections := a.mihomoConnectionsSummary()
 	traffic := a.mihomoTrafficFromConnections(connections, time.Now())
 	version := a.mihomoVersion()
+	if activeCore == "singbox" {
+		if v := a.singboxVersion(); v != "" {
+			version = v
+		}
+	}
 	if raw, ok, _ := a.mihomoControllerJSON(http.MethodGet, "/version", nil); ok {
 		if m, ok := raw.(map[string]any); ok {
 			version = firstNonEmpty(stringMapValue(m, "version"), stringMapValue(m, "premium"), version)
@@ -147,6 +160,7 @@ func (a *App) mihomoOverviewSnapshot() map[string]any {
 	}
 	counts := mihomoLocalConfigCounts(cfg)
 	snapshot := map[string]any{
+		"active_core":          activeCore,
 		"service":              service,
 		"status":               service.Status,
 		"running":              service.Running,
