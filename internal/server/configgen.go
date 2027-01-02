@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -168,6 +169,11 @@ func (a *App) ensureDefaultConfigs() error {
 	if a.mihomoConfigMode() != "custom" {
 		a.ensureGeneratedMihomoConfigCompatibility()
 	}
+	if a.singboxConfigMode() != "custom" && cfg.ProxyCore != "none" {
+		if _, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{WriteFiles: true}); err != nil {
+			a.LogError("server/configgen.go", "初始化编译 Sing-Box 配置失败", map[string]any{"error": err.Error()})
+		}
+	}
 	return nil
 }
 
@@ -244,6 +250,14 @@ func (a *App) writeGeneratedConfigs(cfg SetupConfig) error {
 	if cfg.MosDNSEnabled {
 		if err := cloudflareredirect.ReconcileInjectionIfEnabled(a.DataDir); err != nil {
 			return err
+		}
+	}
+	if a.singboxConfigMode() != "custom" && cfg.ProxyCore != "none" {
+		if _, err := a.CompileMihomoToSingBox(context.Background(), cfg, SingBoxCompileOptions{WriteFiles: true}); err != nil {
+			if cfg.ProxyCore == "singbox" {
+				return fmt.Errorf("compile sing-box config: %w", err)
+			}
+			a.LogError("server/configgen.go", "同步预编译 Sing-Box 配置失败", map[string]any{"error": err.Error()})
 		}
 	}
 	return nil
@@ -1147,7 +1161,13 @@ func (a *App) renderNFT(cfg SetupConfig) string {
 	// DNS/NTP already are.  Ports are operator-tunable via this setting.
 	gameUDPBypass := a.gameUDPBypassPorts()
 	extraBypassRule := ""
-	if customMark := a.mihomoCustomExtraBypassMark(); customMark > 1 {
+	customMark := a.mihomoCustomExtraBypassMark()
+	if cfg.ProxyCore == "singbox" {
+		if sbMark := a.singboxCustomExtraBypassMark(); sbMark > 1 {
+			customMark = sbMark
+		}
+	}
+	if customMark > 1 {
 		extraBypassRule = fmt.Sprintf("    meta mark 0x%x return\n", customMark)
 	}
 	nfprotoPrefix := ""

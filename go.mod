@@ -5,6 +5,7 @@ go 1.24.13
 require (
 	github.com/cloudwego/eino v0.9.15
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
+	github.com/dlclark/regexp2 v1.12.0
 	github.com/golang-jwt/jwt/v5 v5.3.0
 	github.com/sagernet/sing v0.6.7
 	golang.org/x/crypto v0.46.0

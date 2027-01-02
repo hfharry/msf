@@ -636,11 +636,6 @@ func singboxRuntimeConfigPath(dataDir string) string {
 	return filepath.Join(dataDir, "configs", "singbox", "config.runtime.json")
 }
 
-func (a *App) prepareSingBoxRuntimeConfig() error {
-	// Expanded in WP-18 with full Mihomo->Sing-Box compilation and custom JSON normalization.
-	return nil
-}
-
 type serviceSpec struct {
 	DisplayName string
 	Binary      string
