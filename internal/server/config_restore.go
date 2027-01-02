@@ -9,10 +9,95 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+const restoreJournalRelPath = "data/restore-journal.json"
+
+type restoreJournalEntry struct {
+	TargetDir      string `json:"target_dir"`
+	BackupStageDir string `json:"backup_stage_dir"`
+	CreatedAt      string `json:"created_at"`
+}
+
+func shouldExcludeDirFromFullBackup(slashRel string) bool {
+	return slashRel == "logs" || strings.HasPrefix(slashRel, "logs/") ||
+		slashRel == "mihomo/ui" || strings.HasPrefix(slashRel, "mihomo/ui/")
+}
+
+func shouldExcludeFileFromFullBackup(slashRel string) bool {
+	if shouldExcludeDirFromFullBackup(slashRel) {
+		return true
+	}
+	if slashRel == "mihomo/config.runtime.yaml" || slashRel == "singbox/config.runtime.json" {
+		return true
+	}
+	if strings.HasPrefix(slashRel, "singbox/.staged-") {
+		return true
+	}
+	base := strings.ToLower(path.Base(slashRel))
+	return base == "cache.db" ||
+		strings.HasSuffix(base, ".db-wal") ||
+		strings.HasSuffix(base, ".db-shm") ||
+		strings.HasSuffix(base, ".dump") ||
+		strings.HasSuffix(base, ".sock")
+}
+
+func writeRestoreJournal(dataDir string, entry restoreJournalEntry) error {
+	p := filepath.Join(dataDir, restoreJournalRelPath)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(entry, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(p, append(raw, '\n'), 0o600)
+}
+
+func clearRestoreJournal(dataDir string) {
+	_ = os.Remove(filepath.Join(dataDir, restoreJournalRelPath))
+}
+
+// recoverPendingRestoreJournal restores the pre-swap configs directory if the
+// process crashed between publishConfigArchive and SQLite COMMIT.
+func recoverPendingRestoreJournal(dataDir string) error {
+	journalPath := filepath.Join(dataDir, restoreJournalRelPath)
+	raw, err := os.ReadFile(journalPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read restore journal: %w", err)
+	}
+	var entry restoreJournalEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		_ = os.Remove(journalPath)
+		return fmt.Errorf("parse restore journal: %w", err)
+	}
+	cleanRoot := filepath.Clean(dataDir)
+	targetDir := filepath.Clean(entry.TargetDir)
+	backupDir := filepath.Clean(entry.BackupStageDir)
+	withinRoot := func(p string) bool {
+		rel, rErr := filepath.Rel(cleanRoot, p)
+		return rErr == nil && rel != "." && !strings.HasPrefix(rel, "..")
+	}
+	if !withinRoot(targetDir) || !withinRoot(backupDir) {
+		_ = os.Remove(journalPath)
+		return nil
+	}
+	if info, statErr := os.Lstat(backupDir); statErr == nil && info.IsDir() {
+		if err := publishConfigArchive(backupDir, targetDir); err != nil {
+			return fmt.Errorf("recover pending restore from %s to %s: %w", backupDir, targetDir, err)
+		}
+		_ = os.RemoveAll(backupDir)
+	}
+	_ = os.Remove(journalPath)
+	return nil
+}
 
 var (
 	maxRestoreEntries         = 4096
@@ -81,26 +166,50 @@ func (a *App) createFullBackupArchive(ctx context.Context, destZipPath string) (
 		return 0, err
 	}
 
+	entryCount := 1
+	totalUncompressed := int64(len(manifestBytes))
 	streamFileToZip := func(zipName, diskPath string, mode os.FileMode) error {
+		entryCount++
+		if entryCount > maxRestoreEntries {
+			return fmt.Errorf("backup exceeds max entry limit (%d > %d)", entryCount, maxRestoreEntries)
+		}
 		in, err := os.Open(diskPath)
 		if err != nil {
 			return err
 		}
 		defer in.Close()
+		fi, statErr := in.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if fi.Size() > maxRestoreSingleFileBytes {
+			return fmt.Errorf("backup file %s exceeds max single-file size limit (%d > %d bytes)", zipName, fi.Size(), maxRestoreSingleFileBytes)
+		}
+		if totalUncompressed+fi.Size() > maxRestoreTotalBytes {
+			return fmt.Errorf("backup exceeds max total uncompressed size limit (%d bytes)", maxRestoreTotalBytes)
+		}
 		hdr := &zip.FileHeader{
 			Name:   zipName,
 			Method: zip.Deflate,
 		}
 		hdr.SetMode(mode.Perm())
-		if fi, statErr := in.Stat(); statErr == nil {
-			hdr.Modified = fi.ModTime()
-		}
+		hdr.Modified = fi.ModTime()
 		w, err := zw.CreateHeader(hdr)
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(w, in)
-		return err
+		written, err := io.Copy(w, io.LimitReader(in, maxRestoreSingleFileBytes+1))
+		if err != nil {
+			return err
+		}
+		if written > maxRestoreSingleFileBytes {
+			return fmt.Errorf("backup file %s grew past max single-file size limit (%d bytes)", zipName, maxRestoreSingleFileBytes)
+		}
+		totalUncompressed += written
+		if totalUncompressed > maxRestoreTotalBytes {
+			return fmt.Errorf("backup exceeds max total uncompressed size limit (%d bytes)", maxRestoreTotalBytes)
+		}
+		return nil
 	}
 
 	if err := streamFileToZip("database/msf.db", dbSnapPath, 0o600); err != nil {
@@ -120,15 +229,15 @@ func (a *App) createFullBackupArchive(ctx context.Context, destZipPath string) (
 			}
 			slashRel := filepath.ToSlash(rel)
 			if d.IsDir() {
-				if slashRel == "logs" || strings.HasPrefix(slashRel, "logs/") {
+				if shouldExcludeDirFromFullBackup(slashRel) {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			if slashRel == "logs" || strings.HasPrefix(slashRel, "logs/") {
+			if shouldExcludeFileFromFullBackup(slashRel) {
 				return nil
 			}
-			if !d.Type().IsRegular() || strings.HasSuffix(strings.ToLower(slashRel), ".sock") {
+			if !d.Type().IsRegular() {
 				return nil
 			}
 			fi, err := d.Info()
@@ -157,6 +266,9 @@ func (a *App) createFullBackupArchive(ctx context.Context, destZipPath string) (
 	if err := tmpZip.Close(); err != nil {
 		return 0, err
 	}
+	if err := verifyCreatedFullBackupArchive(ctx, tmpZipPath, tmpWorkDir); err != nil {
+		return 0, fmt.Errorf("verify generated backup archive: %w", err)
+	}
 	if err := os.Chmod(tmpZipPath, 0o600); err != nil {
 		return 0, err
 	}
@@ -165,6 +277,47 @@ func (a *App) createFullBackupArchive(ctx context.Context, destZipPath string) (
 	}
 	committed = true
 	return size, nil
+}
+
+func verifyCreatedFullBackupArchive(ctx context.Context, zipPath, workDir string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	if len(zr.File) > maxRestoreEntries {
+		return fmt.Errorf("entry count %d exceeds limit %d", len(zr.File), maxRestoreEntries)
+	}
+	var total int64
+	foundManifest := false
+	foundDB := false
+	for _, f := range zr.File {
+		switch f.Name {
+		case "manifest.json":
+			raw, err := readZipEntryBounded(f, 1<<20, &total)
+			if err != nil {
+				return err
+			}
+			var m fullBackupManifest
+			if err := json.Unmarshal(raw, &m); err != nil || m.FormatVersion != 2 {
+				return fmt.Errorf("invalid manifest in generated archive")
+			}
+			foundManifest = true
+		case "database/msf.db":
+			verifyDB := filepath.Join(workDir, "verify-msf.db")
+			if err := extractZipFileToPath(f, verifyDB, 0o600, &total); err != nil {
+				return err
+			}
+			if _, err := validateBackupSQLiteFile(ctx, verifyDB); err != nil {
+				return err
+			}
+			foundDB = true
+		}
+	}
+	if !foundManifest || !foundDB {
+		return fmt.Errorf("generated archive missing required manifest or database")
+	}
+	return nil
 }
 
 type stagedRestoreResult struct {
@@ -197,11 +350,52 @@ func stageConfigArchiveDetailed(src, dest string, allowFullBackup bool) (*staged
 	if len(archive.File) > maxRestoreEntries {
 		return nil, fmt.Errorf("archive exceeds max entry limit (%d > %d)", len(archive.File), maxRestoreEntries)
 	}
-	hasManifest := false
+	var manifestFile *zip.File
+	hasDBEntry := false
+	archiveHasMihomoUI := false
 	for _, f := range archive.File {
-		if f.Name == "manifest.json" {
-			hasManifest = true
-			break
+		switch {
+		case f.Name == "manifest.json":
+			manifestFile = f
+		case f.Name == "database/msf.db":
+			hasDBEntry = true
+		case strings.HasPrefix(f.Name, "configs/mihomo/ui/"):
+			archiveHasMihomoUI = true
+		}
+	}
+	hasManifest := manifestFile != nil
+	if hasManifest && !allowFullBackup {
+		return nil, fmt.Errorf("full backup archive cannot be restored into a sub-directory")
+	}
+	var parsedManifest fullBackupManifest
+	requiresDB := false
+	cleanSlate := false
+	if hasManifest {
+		if !manifestFile.Mode().IsRegular() {
+			return nil, fmt.Errorf("restore %q: expected a regular file", manifestFile.Name)
+		}
+		var preCheckTotal int64
+		n, err := readZipEntryBounded(manifestFile, 1<<20, &preCheckTotal)
+		if err != nil {
+			return nil, fmt.Errorf("restore %q: %w", manifestFile.Name, err)
+		}
+		if err := json.Unmarshal(n, &parsedManifest); err != nil {
+			return nil, fmt.Errorf("invalid backup manifest.json: %w", err)
+		}
+		if parsedManifest.FormatVersion != 1 && parsedManifest.FormatVersion != 2 {
+			return nil, fmt.Errorf("unsupported backup manifest format_version=%d", parsedManifest.FormatVersion)
+		}
+		if parsedManifest.FormatVersion == 2 {
+			requiresDB = true
+			cleanSlate = true
+		}
+		for _, inc := range parsedManifest.Includes {
+			if strings.TrimSpace(inc) == "database/msf.db" {
+				requiresDB = true
+			}
+		}
+		if requiresDB && !hasDBEntry {
+			return nil, fmt.Errorf("incomplete full backup archive: missing required database/msf.db")
 		}
 	}
 	isFull := allowFullBackup && hasManifest
@@ -230,8 +424,20 @@ func stageConfigArchiveDetailed(src, dest string, allowFullBackup bool) (*staged
 			return nil, fmt.Errorf("invalid restore destination %s", dest)
 		}
 		mode = info.Mode().Perm()
-		if err := copyDir(dest, stage); err != nil {
-			return nil, err
+		if !cleanSlate {
+			// Legacy manifest-less or v1 archives overlay onto existing configs.
+			if err := copyDir(dest, stage); err != nil {
+				return nil, err
+			}
+		} else if !archiveHasMihomoUI {
+			// Clean-slate v2 full restore preserves local read-only Mihomo UI assets
+			// (e.g., Zashboard) when they were intentionally excluded from the backup.
+			localUI := filepath.Join(dest, "mihomo", "ui")
+			if uiInfo, uiErr := os.Lstat(localUI); uiErr == nil && uiInfo.IsDir() {
+				if err := copyDir(localUI, filepath.Join(stage, "mihomo", "ui")); err != nil {
+					return nil, err
+				}
+			}
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
@@ -297,6 +503,9 @@ func stageConfigArchiveDetailed(src, dest string, allowFullBackup bool) (*staged
 		if err := extractConfigEntryNamed(stage, f.Name, f, &totalExtracted); err != nil {
 			return nil, fmt.Errorf("restore %q: %w", f.Name, err)
 		}
+	}
+	if requiresDB && dbTempPath == "" {
+		return nil, fmt.Errorf("incomplete full backup archive: database/msf.db was not extracted")
 	}
 	if err := os.Chmod(stage, mode); err != nil {
 		return nil, err
@@ -637,7 +846,15 @@ func (a *App) restoreConfigArchive(ctx context.Context, src, destRel string) err
 		if err := copyRestoredDatabaseInTx(ctx, conn); err != nil {
 			return err
 		}
+		if err := writeRestoreJournal(a.DataDir, restoreJournalEntry{
+			TargetDir:      dest,
+			BackupStageDir: stage,
+			CreatedAt:      nowString(),
+		}); err != nil {
+			return fmt.Errorf("write restore journal: %w", err)
+		}
 		if err := publishConfigArchive(stage, dest); err != nil {
+			clearRestoreJournal(a.DataDir)
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
@@ -645,9 +862,11 @@ func (a *App) restoreConfigArchive(ctx context.Context, src, destRel string) err
 				keepBackup = true
 				return fmt.Errorf("commit db restore: %w; recover directory at %s: %w", err, stage, undoErr)
 			}
+			clearRestoreJournal(a.DataDir)
 			return err
 		}
 		committed = true
+		clearRestoreJournal(a.DataDir)
 		_, _ = conn.ExecContext(context.Background(), `DETACH DATABASE restore_src`)
 		_ = conn.Close()
 		// Re-inject controller secret using the restored DB secret if mihomo/config.yaml exists.
